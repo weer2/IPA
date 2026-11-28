@@ -28,7 +28,8 @@ class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
         let cc = WKUserContentController()
         cc.addUserScript(patch)
         bridge = NativeBridge()
-        // ipaBridge 承载抓取指令与外链打开
+        bridge.controller = self
+        // ipaBridge 承载数据读取/下载/外链打开
         cc.add(bridge, name: "ipaBridge")
         // openLink 单独通道，避免与抓取消息混淆
         cc.add(OpenLinkHandler(controller: self), name: "openLink")

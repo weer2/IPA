@@ -3,21 +3,17 @@
 """
 IPA资源助手 · 动态抓取代理服务（零第三方依赖）
 
-解决手机端 H5 的 CORS 限制：浏览器无法直连各 AList 站点 API，
-由本服务在服务端聚合抓取，手机端只需同源访问 /api/*。
+策略：最近 5 日新增 app + 全目录树抓取（密码目录跳过）+ 密码每日刷新。
+下载：不写死 /d/ 直链（部分站返回 JSON 报错），改为点击时实时取 /api/fs/get 的 raw_url。
 
 接口：
-  GET  /                  -> index.html（同源托管）
-  GET  /api/status        -> 当前缓存状态、上次刷新时间、是否刷新中
-  GET  /api/data          -> 完整数据（站点 + 密码 + 本月更新文件）
-  GET  /api/password      -> 实时抓取全部站点密码（轻量，每次调用实时抓）
-  GET  /api/password?site=xxx -> 单站实时密码
-  POST /api/refresh       -> 触发后台刷新文件列表
-  GET  /health            -> 健康检查
-
-用法：
-  python server.py --port 8765
-手机访问：http://<本机局域网IP>:8765/
+  GET  /                        -> index.html
+  GET  /api/status              -> 状态
+  GET  /api/data                -> 完整数据（站点 + 5日新增 + 目录树 + 抓取报告）
+  GET  /api/password[?site=]    -> 实时密码
+  GET  /api/download-url?site=&path= -> 实时下载直链（raw_url，15分钟有效）
+  GET  /api/refresh?kind=       -> 内部刷新（UI 不再暴露手动刷新）
+  GET  /health
 """
 import os, sys, json, re, time, subprocess, threading, urllib.parse, argparse
 from datetime import datetime, timedelta
@@ -28,7 +24,6 @@ DATA_FILE = os.path.join(BASE, "data.json")
 INDEX_FILE = os.path.join(BASE, "index.html")
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
 
-# ---- 站点元数据（顺序 = 应用内顺序）----
 SITES = [
     "gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
     "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
@@ -55,29 +50,21 @@ NO_PW = {
     "share.nyxz166.com": (None, "未发现密码门 / 直接访问"),
 }
 
-# ---- 刷新策略 ----
-WINDOW_DAYS = 90          # 软件更新：最近 90 天新增
-PERIOD_LABEL = "最近90天新增"
+WINDOW_DAYS = 5
+PERIOD_LABEL = "最近5日新增"
 
 def since_date():
-    """最近 WINDOW_DAYS 天的起始日期（含），YYYY-MM-DD"""
     return (datetime.now() - timedelta(days=WINDOW_DAYS)).strftime("%Y-%m-%d")
 
-# ---- 全局缓存 ----
 STATE = {
-    "data": None,
-    "refreshed_at": None,
-    "refreshing": False,
-    "refreshing_passwords": False,
-    "last_error": None,
-    "month": datetime.now().strftime("%Y-%m"),  # 兼容旧字段
-    "since": since_date(),
+    "data": None, "refreshed_at": None, "refreshing": False,
+    "refreshing_passwords": False, "last_error": None,
+    "month": datetime.now().strftime("%Y-%m"), "since": since_date(),
 }
 STATE_LOCK = threading.Lock()
 
 
 def curl(url, method="GET", body=None, headers=None, timeout=14):
-    """用 curl 子进程请求，返回 (stdout str, ok bool)。规避 urllib SSL 卡死。"""
     cmd = ["curl", "-s", "-k", "--max-time", str(timeout), "-X", method, url]
     for k, v in (headers or {}).items():
         cmd += ["-H", f"{k}: {v}"]
@@ -87,9 +74,8 @@ def curl(url, method="GET", body=None, headers=None, timeout=14):
         cmd += ["--data-binary", body]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout + 3)
-        out = (p.stdout or b"").decode("utf-8", errors="replace")
-        return out, True
-    except Exception as e:
+        return (p.stdout or b"").decode("utf-8", errors="replace"), True
+    except Exception:
         return "", False
 
 
@@ -103,9 +89,8 @@ def curl_json(url, method="GET", body=None, headers=None, timeout=14):
         return None
 
 
-# ---------------- 密码抓取 ----------------
+# ---------------- 密码 ----------------
 def pw_gfm():
-    # 后台登录需要保持 cookie：用 curl -c/-b 共享 cookie jar
     cookie = os.path.join(BASE, ".gfm_cookie")
     cmd_login = ["curl", "-s", "-k", "--max-time", "16", "-c", cookie, "-b", cookie, "-X", "POST",
                  "https://xinsu.pgbug.com/backend/admin.php",
@@ -172,7 +157,7 @@ def fetch_one_password(site):
     except Exception as e:
         note = f"抓取异常: {type(e).__name__}"
     if val is None:
-        note += " / 本次抓取失败，显示上次缓存值"
+        note += " / 本次抓取失败"
     return {"site": site, "password": val, "note": note.strip(" /"), "at": now}
 
 
@@ -187,55 +172,93 @@ def fetch_all_passwords():
     return [out[s] for s in SITES]
 
 
-# ---------------- 文件列举 ----------------
-def api_list(site, path, since, timeout=10):
+# ---------------- 目录/文件抓取 ----------------
+def api_list(site, path, timeout=14):
     body = {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": False}
     return curl_json(f"https://{site}/api/fs/list", "POST", body,
                      {"Content-Type": "application/json", "User-Agent": UA}, timeout)
 
 
-def crawl_site(site, since="", max_dirs=900, depth_cap=4, workers=10):
-    """抓取 site 最近 90 天新增文件。since 为起始日期 YYYY-MM-DD（含）。"""
+def api_raw_url(site, path, password="", timeout=14):
+    """实时获取下载直链（签名 15 分钟有效）。"""
+    body = {"path": path, "password": password}
+    j = curl_json(f"https://{site}/api/fs/get", "POST", body,
+                  {"Content-Type": "application/json", "User-Agent": UA}, timeout)
+    if not isinstance(j, dict) or j.get("code") != 200:
+        return None
+    data = j.get("data") or {}
+    return data.get("raw_url")
+
+
+def _sort_nodes(arr):
+    dirs = [z for z in arr if z.get("t") == "d"]
+    files = [z for z in arr if z.get("t") == "f"]
+    dirs.sort(key=lambda z: z.get("n", ""))
+    files.sort(key=lambda z: (z.get("d", ""), z.get("n", "")), reverse=True)
+    for z in dirs:
+        z["c"] = _sort_nodes(z.get("c", []))
+    return dirs + files
+
+
+def crawl_site_full(site, since="", max_dirs=2500, depth_cap=6, workers=10):
+    """全目录抓取。返回 (recent5d, tree, ndirs, errs, total_files)。
+    需要密码的目录（code!=200 / data.password）跳过，记入 errs。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     since = since or STATE.get("since") or since_date()
-    seen, items, errs = set(), [], []
+    seen, nodes, recent, errs = set(), {}, [], []
     frontier = [("/", 0)]
     lock = threading.Lock()
-
-    def work(path, d):
-        return path, d, api_list(site, path, since)
 
     while frontier and len(seen) < max_dirs:
         batch, frontier = frontier[:workers], frontier[workers:]
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for f in as_completed([ex.submit(work, p, d) for p, d in batch]):
-                path, d, j = f.result()
+            futs = {ex.submit(api_list, site, p): (p, d) for p, d in batch}
+            for f in as_completed(futs):
+                p, d = futs[f]
+                try:
+                    j = f.result()
+                except Exception:
+                    j = None
                 with lock:
-                    if path in seen:
+                    if p in seen:
                         continue
-                    seen.add(path)
+                    seen.add(p)
                     if not isinstance(j, dict) or j.get("code") != 200:
-                        errs.append(f"{path}:{j.get('code') if isinstance(j, dict) else 'err'}")
+                        errs.append(f"{p}:{j.get('code') if isinstance(j, dict) else 'err'}")
                         continue
-                    for x in (j.get("data") or {}).get("content") or []:
+                    data = j.get("data") or {}
+                    if data.get("password"):
+                        errs.append(f"{p}:需密码-跳过")
+                        continue
+                    for x in data.get("content") or []:
                         nm = x.get("name") or ""
-                        full = path.rstrip("/") + "/" + nm
+                        full = p.rstrip("/") + "/" + nm
                         mod = (x.get("modified") or "")[:10]
                         if x.get("is_dir"):
+                            nodes[full] = {"n": nm, "p": full, "t": "d", "c": []}
                             if d < depth_cap:
                                 frontier.append((full, d + 1))
-                        elif mod >= since:
-                            items.append({
-                                "name": nm, "date": mod, "path": full,
-                                "url": f"https://{site}/d/" + urllib.parse.quote(full),
-                                "size": x.get("size"),
-                            })
-    items.sort(key=lambda z: (z["date"], z["name"]), reverse=True)
-    return items, len(seen), errs[:5]
+                        else:
+                            node = {"n": nm, "p": full, "t": "f", "d": mod}
+                            if x.get("size"):
+                                node["s"] = x["size"]
+                            nodes[full] = node
+                            if mod >= since:
+                                recent.append({"name": nm, "date": mod, "path": full, "size": x.get("size")})
+
+    roots = []
+    for path, node in nodes.items():
+        parent = path.rsplit("/", 1)[0] or "/"
+        if parent in nodes:
+            nodes[parent].setdefault("c", []).append(node)
+        else:
+            roots.append(node)
+    recent.sort(key=lambda z: (z.get("date", ""), z.get("name", "")), reverse=True)
+    return recent, _sort_nodes(roots), len(seen), errs[:12], len(nodes)
 
 
+# ---------------- 刷新 ----------------
 def _merge_password_map(sites, pwmap):
-    """把最新密码合并进站点列表（密码每日刷新，独立通道也复用）。"""
     for site_obj in sites:
         p = pwmap.get(site_obj["site"], {})
         if p.get("password") is not None:
@@ -244,29 +267,46 @@ def _merge_password_map(sites, pwmap):
     return sites
 
 
+def _build_report(sites, pwlist):
+    pwmap = {p["site"]: p for p in pwlist}
+    pwd_fail = [s for s in SITES
+                if s not in NO_PW and not (pwmap.get(s) or {}).get("password")]
+    crawl_fail = [{"site": s["site"], "name": s["name"], "reason": (s.get("errors") or ["无文件"])[0]}
+                  for s in sites if not s.get("total_files")]
+    return {
+        "site_total": len(SITES),
+        "site_ok": len([s for s in sites if s.get("total_files")]),
+        "site_fail": crawl_fail,
+        "app_total": sum(s.get("count", 0) for s in sites),
+        "file_total": sum(s.get("total_files", 0) for s in sites),
+        "password_total": len([s for s in SITES if (pwmap.get(s) or {}).get("password")]),
+        "password_fail": pwd_fail,
+        "crawl_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
 def refresh_passwords_only():
-    """仅刷新网盘密码：读现有 data.json，更新密码字段，写回。"""
     with STATE_LOCK:
         if STATE["refreshing_passwords"]:
             return False
         STATE["refreshing_passwords"] = True
     try:
-        pwmap = {p["site"]: p for p in fetch_all_passwords()}
+        pwlist = fetch_all_passwords()
+        pwmap = {p["site"]: p for p in pwlist}
         with open(DATA_FILE, encoding="utf-8") as fp:
             data = json.load(fp)
-        data["sites"] = _merge_password_map(data.get("sites", []), pwmap)
+        _merge_password_map(data.get("sites", []), pwmap)
         data["password_updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        data["report"] = _build_report(data.get("sites", []), pwlist)
         with open(DATA_FILE, "w", encoding="utf-8") as fp:
             json.dump(data, fp, ensure_ascii=False, indent=2)
         with STATE_LOCK:
             STATE["data"] = data
             STATE["last_error"] = None
-        print(f"[{data['password_updated_at']}] passwords refreshed", flush=True)
         return True
     except Exception as e:
         with STATE_LOCK:
             STATE["last_error"] = f"{type(e).__name__}: {e}"
-        print("password refresh error:", e, flush=True)
         return False
     finally:
         with STATE_LOCK:
@@ -274,7 +314,6 @@ def refresh_passwords_only():
 
 
 def do_refresh(kind="all"):
-    """后台刷新。kind=items 只刷软件列表；password 只刷密码；all 全部。"""
     if kind == "password":
         return refresh_passwords_only()
     with STATE_LOCK:
@@ -284,31 +323,32 @@ def do_refresh(kind="all"):
     try:
         since = since_date()
         STATE["since"] = since
-        pwmap = {p["site"]: p for p in fetch_all_passwords()}
+        pwlist = fetch_all_passwords()
+        pwmap = {p["site"]: p for p in pwlist}
         sites = []
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            futs = {ex.submit(crawl_site, s, since): s for s in SITES}
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = {ex.submit(crawl_site_full, s, since): s for s in SITES}
             for f in as_completed(futs):
                 s = futs[f]
-                items, ndirs, errs = f.result()
+                try:
+                    recent, tree, ndirs, errs, total_files = f.result()
+                except Exception as e:
+                    recent, tree, ndirs, errs, total_files = [], [], 0, [type(e).__name__], 0
                 p = pwmap.get(s, {})
                 sites.append({
                     "site": s, "name": NAMES[s], "homepage": f"https://{s}/",
                     "password": p.get("password"), "password_note": p.get("note", ""),
-                    "count": len(items), "items": items,
-                    "errors": errs, "dirs_scanned": ndirs,
+                    "count": len(recent), "items": recent, "tree": tree,
+                    "errors": errs, "dirs_scanned": ndirs, "total_files": total_files,
                 })
         sites.sort(key=lambda x: SITES.index(x["site"]) if x["site"] in SITES else 99)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         data = {
-            "updated_at": now,
-            "password_updated_at": now,
-            "month": datetime.now().strftime("%Y-%m"),  # 兼容字段
-            "window_days": WINDOW_DAYS,
-            "since": since,
-            "period_label": PERIOD_LABEL,
-            "sites": sites,
+            "updated_at": now, "password_updated_at": now,
+            "month": datetime.now().strftime("%Y-%m"), "window_days": WINDOW_DAYS,
+            "since": since, "period_label": PERIOD_LABEL,
+            "sites": sites, "report": _build_report(sites, pwlist),
         }
         with open(DATA_FILE, "w", encoding="utf-8") as fp:
             json.dump(data, fp, ensure_ascii=False, indent=2)
@@ -316,7 +356,8 @@ def do_refresh(kind="all"):
             STATE["data"] = data
             STATE["refreshed_at"] = now
             STATE["last_error"] = None
-        print(f"[{now}] refreshed: {sum(x['count'] for x in sites)} items since {since}", flush=True)
+        print(f"[{now}] refreshed {sum(x['count'] for x in sites)} new apps, "
+              f"{sum(x['total_files'] for x in sites)} files since {since}", flush=True)
         return True
     except Exception as e:
         with STATE_LOCK:
@@ -333,13 +374,12 @@ def load_cached():
         with open(DATA_FILE, encoding="utf-8") as fp:
             STATE["data"] = json.load(fp)
             STATE["refreshed_at"] = STATE["data"].get("updated_at")
-            STATE["month"] = STATE["data"].get("month", STATE["month"])
             STATE["since"] = STATE["data"].get("since", STATE["since"])
     except Exception:
         pass
 
 
-# ---------------- HTTP 服务 ----------------
+# ---------------- HTTP ----------------
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -376,66 +416,53 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        path = u.path
-        qs = urllib.parse.parse_qs(u.query)
+        path, qs = u.path, urllib.parse.parse_qs(u.query)
         if path in ("/", "/index.html"):
             self._file(INDEX_FILE, "text/html; charset=utf-8")
         elif path == "/health":
             self._json({"ok": True, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        elif path == "/api/sidestore":
+            try:
+                with open(os.path.join(BASE, "sidestore.json"), encoding="utf-8") as fp:
+                    self._json(json.load(fp))
+            except Exception:
+                self._json({"error": "sidestore not available"}, 404)
         elif path == "/api/status":
             with STATE_LOCK:
-                self._json({
-                    "refreshed_at": STATE["refreshed_at"],
-                    "refreshing": STATE["refreshing"],
-                    "refreshing_passwords": STATE["refreshing_passwords"],
-                    "month": STATE["month"],
-                    "since": STATE["since"],
-                    "window_days": WINDOW_DAYS,
-                    "last_error": STATE["last_error"],
-                    "has_data": STATE["data"] is not None,
-                })
+                self._json({"refreshed_at": STATE["refreshed_at"], "refreshing": STATE["refreshing"],
+                            "since": STATE["since"], "window_days": WINDOW_DAYS,
+                            "last_error": STATE["last_error"], "has_data": STATE["data"] is not None})
         elif path == "/api/data":
             with STATE_LOCK:
                 data = STATE["data"]
-                refreshing = STATE["refreshing"]
-            if data is None:
-                self._json({"error": "no data yet", "refreshing": refreshing}, 503)
-            else:
-                # 附带刷新状态，前端可提示
-                out = dict(data)
-                out["refreshing"] = refreshing
-                self._json(out)
+            self._json(data if data else {"error": "no data yet"}, 200 if data else 503)
         elif path == "/api/password":
             site = (qs.get("site") or [None])[0]
             try:
-                if site and site in SITES:
-                    self._json(fetch_one_password(site))
-                else:
-                    self._json({"passwords": fetch_all_passwords()})
+                self._json(fetch_one_password(site) if site in SITES else {"passwords": fetch_all_passwords()})
             except Exception as e:
                 self._json({"error": str(e)}, 500)
+        elif path == "/api/download-url":
+            site, p = (qs.get("site") or [None])[0], (qs.get("path") or [None])[0]
+            if site not in SITES or not p:
+                self._json({"error": "site/path required"}, 400)
+                return
+            raw = api_raw_url(site, p)
+            self._json({"site": site, "path": p, "url": raw} if raw
+                       else {"error": "raw_url unavailable; use in-app download"}, 200 if raw else 502)
+        elif path == "/api/refresh":
+            with STATE_LOCK:
+                started = not STATE["refreshing"]
+                if started:
+                    threading.Thread(target=do_refresh, daemon=True).start()
+            self._json({"started": started})
         else:
             self.send_error(404)
 
     def do_POST(self):
-        u = urllib.parse.urlparse(self.path)
-        qs = urllib.parse.parse_qs(u.query)
-        if u.path == "/api/refresh":
-            kind = (qs.get("kind") or ["all"])[0]
-            if kind not in ("all", "items", "password"):
-                kind = "all"
-            started = False
-            with STATE_LOCK:
-                busy = STATE["refreshing"] if kind != "password" else STATE["refreshing_passwords"]
-                if not busy:
-                    threading.Thread(target=do_refresh, args=(kind,), daemon=True).start()
-                    started = True
-            self._json({"started": started, "kind": kind})
-        else:
-            self.send_error(404)
+        self.do_GET()
 
     def log_message(self, fmt, *args):
-        # 精简日志
         pass
 
 
@@ -445,29 +472,11 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--no-auto-refresh", action="store_true")
     args = ap.parse_args()
-
     load_cached()
-    print(f"IPA资源助手服务启动: http://{args.host}:{args.port}/", flush=True)
-    if STATE["data"]:
-        print(f"已加载缓存: {STATE['refreshed_at']} month={STATE['month']}", flush=True)
-    else:
-        print("无缓存，首次启动将抓取（约数分钟）", flush=True)
-
-    # 启动时异步刷新
+    print(f"IPA资源助手服务: http://{args.host}:{args.port}/", flush=True)
     if not args.no_auto_refresh:
         threading.Thread(target=do_refresh, daemon=True).start()
-    # 定时刷新（每 20 分钟）
-    def loop():
-        while True:
-            time.sleep(20 * 60)
-            do_refresh()
-    threading.Thread(target=loop, daemon=True).start()
-
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        print("stopped", flush=True)
+    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

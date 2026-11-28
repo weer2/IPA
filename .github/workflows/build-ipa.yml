@@ -1,0 +1,117 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      method:
+        description: '签名分发方式'
+        required: true
+        default: 'ad-hoc'
+        type: choice
+        options:
+          - ad-hoc
+          - development
+          - app-store
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: 安装签名证书
+        env:
+          CERT_P12_BASE64: ${{ secrets.CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12_BASE64" ]; then
+            echo "::error::未配置 CERT_P12_BASE64 secret"
+            exit 1
+          fi
+          KEYCHAIN_PATH=$RUNNER_TEMP/signing.keychain-db
+          KEYCHAIN_PW="temp-password"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          echo "$CERT_P12_BASE64" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security import $RUNNER_TEMP/cert.p12 -k "$KEYCHAIN_PATH" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+      - name: 安装 Provisioning Profile
+        env:
+          PROFILE_BASE64: ${{ secrets.PROFILE_BASE64 }}
+          BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
+        run: |
+          if [ -n "$PROFILE_BASE64" ]; then
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            echo "$PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
+          fi
+
+      - name: 读取签名参数
+        id: meta
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
+        run: |
+          echo "team=$TEAM_ID" >> $GITHUB_OUTPUT
+          echo "bundle=${BUNDLE_ID:-com.yourname.iparesource}" >> $GITHUB_OUTPUT
+          echo "method=${{ github.event.inputs.method || 'ad-hoc' }}" >> $GITHUB_OUTPUT
+
+      - name: Archive
+        env:
+          TEAM_ID: ${{ steps.meta.outputs.team }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle }}
+        run: |
+          xcodebuild clean archive \
+            -project IPAResource.xcodeproj \
+            -scheme IPAResource \
+            -configuration Release \
+            -archivePath $RUNNER_TEMP/IPAResource.xcarchive \
+            -destination 'generic/platform=iOS' \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE_SPECIFIER="${{ secrets.PROFILE_NAME }}" \
+            -allowProvisioningUpdates
+
+      - name: 生成导出配置
+        env:
+          TEAM_ID: ${{ steps.meta.outputs.team }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle }}
+          METHOD: ${{ steps.meta.outputs.method }}
+          PROFILE_NAME: ${{ secrets.PROFILE_NAME }}
+        run: |
+          cat > $RUNNER_TEMP/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>$METHOD</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>compileBitcode</key><false/>
+            <key>stripSwiftSymbols</key><true/>
+            <key>provisioningProfiles</key>
+            <dict><key>$BUNDLE_ID</key><string>$PROFILE_NAME</string></dict>
+          </dict></plist>
+          EOF
+
+      - name: 导出 IPA
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath $RUNNER_TEMP/IPAResource.xcarchive \
+            -exportPath $RUNNER_TEMP/export \
+            -exportOptionsPlist $RUNNER_TEMP/ExportOptions.plist
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPAResource-${{ steps.meta.outputs.method }}
+          path: ${{ runner.temp }}/export/*.ipa
+          retention-days: 30

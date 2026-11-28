@@ -8,6 +8,11 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
 
     weak var webView: WKWebView?
 
+    // 本地缓存键：App 秒开读缓存，离线可用；每日 00:05 后首次打开自动刷新
+    private let cacheDataKey = "ipa_cached_data"
+    private let cacheTimeKey = "ipa_cached_at"
+    private let defaults = UserDefaults.standard
+
     private let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
     private let sites = [
         "gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
@@ -49,7 +54,13 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         guard let body = message.body as? [String: Any], let action = body["action"] as? String else { return }
         switch action {
         case "getData":
-            refreshAll()
+            // App 打开时：从云端 data.json 秒取最新已抓取数据（不现场刷新）
+            fetchCloudData()
+        case "refresh":
+            // 用户手动点刷新按钮：现场抓取全部站点 + 密码，完成后弹提示
+            refreshAll(manual: true)
+        case "getCached":
+            emitCachedData()
         case "passwords":
             fetchAllPasswords()
         case "password":
@@ -118,6 +129,65 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     }
     private func nowString() -> String {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f.string(from: Date())
+    }
+
+    /// 最近一次 00:05 的时间点（北京时间语义：本地时区每日 00:05 为刷新界）
+    private func lastRefreshBoundary() -> Date {
+        let cal = Calendar.current
+        let now = Date()
+        var comps = cal.dateComponents([.year, .month, .day], from: now)
+        comps.hour = 0; comps.minute = 5; comps.second = 0
+        guard var boundary = cal.date(from: comps) else { return now }
+        if boundary > now {
+            boundary = cal.date(byAdding: .day, value: -1, to: boundary) ?? now
+        }
+        return boundary
+    }
+
+    /// 判断是否需要自动刷新：无缓存，或缓存时间早于最近的 00:05 界
+    private func needAutoRefresh() -> Bool {
+        guard let t = defaults.object(forKey: cacheTimeKey) as? Date else { return true }
+        return t < lastRefreshBoundary()
+    }
+
+    /// 读取缓存并通过回调发给 JS（秒开）
+    private func emitCachedData() {
+        guard let s = defaults.string(forKey: cacheDataKey), !s.isEmpty else { return }
+        callJS("window.onNativeData", s)
+        if let t = defaults.object(forKey: cacheTimeKey) as? Date {
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            callJS("window.onCacheTime", f.string(from: t))
+        }
+    }
+
+    /// App 打开时秒取云端 data.json（每日 00:05 由 Actions 刷新），失败回退本地缓存。
+    /// 不现场刷新——现场抓取只在用户点刷新按钮时通过 refreshAll 触发。
+    private func fetchCloudData() {
+        let url = "https://raw.githubusercontent.com/weer2/IPA/main/data.json?t=\(Int(Date().timeIntervalSince1970))"
+        request(url, headers: ["Cache-Control": "no-cache"]) { [weak self] data in
+            guard let self = self, let d = data,
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let sites = obj["sites"] as? [[String: Any]], !sites.isEmpty else {
+                self?.emitCachedData()
+                return
+            }
+            // 云端数据可用：写入本地缓存并展示
+            if let s = String(data: d, encoding: .utf8) {
+                self.defaults.set(s, forKey: self.cacheDataKey)
+                self.defaults.set(Date(), forKey: self.cacheTimeKey)
+            }
+            self.callJS("window.onNativeData", String(data: d, encoding: .utf8) ?? "{}")
+            self.callJS("window.onCloudOK", obj["updated_at"] as? String ?? "")
+        }
+    }
+
+    /// 刷新完成回调（manual=true 时 JS 弹"刷新完成"提示）
+    private func notifyRefreshDone(manual: Bool, count: Int) {
+        let obj: [String: Any] = ["manual": manual, "count": count, "at": nowString()]
+        if let d = try? JSONSerialization.data(withJSONObject: obj),
+           let s = String(data: d, encoding: .utf8) {
+            callJS("window.onRefreshDone", s)
+        }
     }
 
     private func fetchOnePassword(site: String) {
@@ -279,7 +349,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         completion(items, visited.count)
     }
 
-    private func refreshAll() {
+    private func refreshAll(manual: Bool = true) {
         guard let web = webView else { return }
         let group = DispatchGroup()
         var pwMap: [String: (String?, String)] = [:]
@@ -315,7 +385,14 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
             let obj: [String: Any] = ["updated_at": self.nowString(), "month": self.currentMonth(),
                                       "sites": ordered]
             if let d = try? JSONSerialization.data(withJSONObject: obj),
-               let str = String(data: d, encoding: .utf8) { self.callJS("window.onNativeData", str) }
+               let str = String(data: d, encoding: .utf8) {
+                // 写入本地缓存 + 刷新时间
+                self.defaults.set(str, forKey: self.cacheDataKey)
+                self.defaults.set(Date(), forKey: self.cacheTimeKey)
+                self.callJS("window.onNativeData", str)
+                let total = ordered.reduce(0) { $0 + (($1["count"] as? Int) ?? 0) }
+                self.notifyRefreshDone(manual: manual, count: total)
+            }
             _ = web
         }
     }

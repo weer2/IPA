@@ -1,0 +1,38 @@
+name: Daily Refresh Data (00:05 CST)
+
+# 每日北京时间 00:05（= UTC 前一日 16:05）刷新各网盘本月更新与最新密码，
+# 把结果写入仓库 data.json。IPA 内原生抓取为准，此文件供网页版/离线快照与在线查看。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '5 16 * * *'   # UTC 16:05 = 北京时间次日 00:05
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Refresh data
+        run: python refresh_data.py
+
+      - name: Commit data.json
+        run: |
+          git config user.name "weer2"
+          git config user.email "weer2@users.noreply.github.com"
+          git add -f data.json
+          if git diff --cached --quiet; then
+            echo "no changes"
+          else
+            git commit -m "chore: daily refresh data.json"
+            git push
+          fi

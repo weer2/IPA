@@ -20,7 +20,7 @@ IPA资源助手 · 动态抓取代理服务（零第三方依赖）
 手机访问：http://<本机局域网IP>:8765/
 """
 import os, sys, json, re, time, subprocess, threading, urllib.parse, argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -55,13 +55,23 @@ NO_PW = {
     "share.nyxz166.com": (None, "未发现密码门 / 直接访问"),
 }
 
+# ---- 刷新策略 ----
+WINDOW_DAYS = 90          # 软件更新：最近 90 天新增
+PERIOD_LABEL = "最近90天新增"
+
+def since_date():
+    """最近 WINDOW_DAYS 天的起始日期（含），YYYY-MM-DD"""
+    return (datetime.now() - timedelta(days=WINDOW_DAYS)).strftime("%Y-%m-%d")
+
 # ---- 全局缓存 ----
 STATE = {
     "data": None,
     "refreshed_at": None,
     "refreshing": False,
+    "refreshing_passwords": False,
     "last_error": None,
-    "month": datetime.now().strftime("%Y-%m"),
+    "month": datetime.now().strftime("%Y-%m"),  # 兼容旧字段
+    "since": since_date(),
 }
 STATE_LOCK = threading.Lock()
 
@@ -178,21 +188,22 @@ def fetch_all_passwords():
 
 
 # ---------------- 文件列举 ----------------
-def api_list(site, path, month, timeout=10):
+def api_list(site, path, since, timeout=10):
     body = {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": False}
     return curl_json(f"https://{site}/api/fs/list", "POST", body,
                      {"Content-Type": "application/json", "User-Agent": UA}, timeout)
 
 
-def crawl_site(site, month="", max_dirs=900, depth_cap=4, workers=10):
+def crawl_site(site, since="", max_dirs=900, depth_cap=4, workers=10):
+    """抓取 site 最近 90 天新增文件。since 为起始日期 YYYY-MM-DD（含）。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    month = month or STATE["month"]
+    since = since or STATE.get("since") or since_date()
     seen, items, errs = set(), [], []
     frontier = [("/", 0)]
     lock = threading.Lock()
 
     def work(path, d):
-        return path, d, api_list(site, path, month)
+        return path, d, api_list(site, path, since)
 
     while frontier and len(seen) < max_dirs:
         batch, frontier = frontier[:workers], frontier[workers:]
@@ -213,7 +224,7 @@ def crawl_site(site, month="", max_dirs=900, depth_cap=4, workers=10):
                         if x.get("is_dir"):
                             if d < depth_cap:
                                 frontier.append((full, d + 1))
-                        elif mod.startswith(month):
+                        elif mod >= since:
                             items.append({
                                 "name": nm, "date": mod, "path": full,
                                 "url": f"https://{site}/d/" + urllib.parse.quote(full),
@@ -223,20 +234,61 @@ def crawl_site(site, month="", max_dirs=900, depth_cap=4, workers=10):
     return items, len(seen), errs[:5]
 
 
-def do_refresh():
-    """后台刷新全部站点的本月文件列表 + 密码，写回 data.json。"""
+def _merge_password_map(sites, pwmap):
+    """把最新密码合并进站点列表（密码每日刷新，独立通道也复用）。"""
+    for site_obj in sites:
+        p = pwmap.get(site_obj["site"], {})
+        if p.get("password") is not None:
+            site_obj["password"] = p.get("password")
+        site_obj["password_note"] = p.get("note", site_obj.get("password_note", ""))
+    return sites
+
+
+def refresh_passwords_only():
+    """仅刷新网盘密码：读现有 data.json，更新密码字段，写回。"""
+    with STATE_LOCK:
+        if STATE["refreshing_passwords"]:
+            return False
+        STATE["refreshing_passwords"] = True
+    try:
+        pwmap = {p["site"]: p for p in fetch_all_passwords()}
+        with open(DATA_FILE, encoding="utf-8") as fp:
+            data = json.load(fp)
+        data["sites"] = _merge_password_map(data.get("sites", []), pwmap)
+        data["password_updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(DATA_FILE, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+        with STATE_LOCK:
+            STATE["data"] = data
+            STATE["last_error"] = None
+        print(f"[{data['password_updated_at']}] passwords refreshed", flush=True)
+        return True
+    except Exception as e:
+        with STATE_LOCK:
+            STATE["last_error"] = f"{type(e).__name__}: {e}"
+        print("password refresh error:", e, flush=True)
+        return False
+    finally:
+        with STATE_LOCK:
+            STATE["refreshing_passwords"] = False
+
+
+def do_refresh(kind="all"):
+    """后台刷新。kind=items 只刷软件列表；password 只刷密码；all 全部。"""
+    if kind == "password":
+        return refresh_passwords_only()
     with STATE_LOCK:
         if STATE["refreshing"]:
             return False
         STATE["refreshing"] = True
     try:
-        month = datetime.now().strftime("%Y-%m")
-        STATE["month"] = month
+        since = since_date()
+        STATE["since"] = since
         pwmap = {p["site"]: p for p in fetch_all_passwords()}
         sites = []
         from concurrent.futures import ThreadPoolExecutor, as_completed
         with ThreadPoolExecutor(max_workers=4) as ex:
-            futs = {ex.submit(crawl_site, s, month): s for s in SITES}
+            futs = {ex.submit(crawl_site, s, since): s for s in SITES}
             for f in as_completed(futs):
                 s = futs[f]
                 items, ndirs, errs = f.result()
@@ -248,18 +300,23 @@ def do_refresh():
                     "errors": errs, "dirs_scanned": ndirs,
                 })
         sites.sort(key=lambda x: SITES.index(x["site"]) if x["site"] in SITES else 99)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         data = {
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "month": month,
+            "updated_at": now,
+            "password_updated_at": now,
+            "month": datetime.now().strftime("%Y-%m"),  # 兼容字段
+            "window_days": WINDOW_DAYS,
+            "since": since,
+            "period_label": PERIOD_LABEL,
             "sites": sites,
         }
         with open(DATA_FILE, "w", encoding="utf-8") as fp:
             json.dump(data, fp, ensure_ascii=False, indent=2)
         with STATE_LOCK:
             STATE["data"] = data
-            STATE["refreshed_at"] = data["updated_at"]
+            STATE["refreshed_at"] = now
             STATE["last_error"] = None
-        print(f"[{data['updated_at']}] refreshed: {sum(x['count'] for x in sites)} items", flush=True)
+        print(f"[{now}] refreshed: {sum(x['count'] for x in sites)} items since {since}", flush=True)
         return True
     except Exception as e:
         with STATE_LOCK:
@@ -277,6 +334,7 @@ def load_cached():
             STATE["data"] = json.load(fp)
             STATE["refreshed_at"] = STATE["data"].get("updated_at")
             STATE["month"] = STATE["data"].get("month", STATE["month"])
+            STATE["since"] = STATE["data"].get("since", STATE["since"])
     except Exception:
         pass
 
@@ -329,7 +387,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({
                     "refreshed_at": STATE["refreshed_at"],
                     "refreshing": STATE["refreshing"],
+                    "refreshing_passwords": STATE["refreshing_passwords"],
                     "month": STATE["month"],
+                    "since": STATE["since"],
+                    "window_days": WINDOW_DAYS,
                     "last_error": STATE["last_error"],
                     "has_data": STATE["data"] is not None,
                 })
@@ -358,13 +419,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
         if u.path == "/api/refresh":
+            kind = (qs.get("kind") or ["all"])[0]
+            if kind not in ("all", "items", "password"):
+                kind = "all"
             started = False
             with STATE_LOCK:
-                if not STATE["refreshing"]:
-                    threading.Thread(target=do_refresh, daemon=True).start()
+                busy = STATE["refreshing"] if kind != "password" else STATE["refreshing_passwords"]
+                if not busy:
+                    threading.Thread(target=do_refresh, args=(kind,), daemon=True).start()
                     started = True
-            self._json({"started": started})
+            self._json({"started": started, "kind": kind})
         else:
             self.send_error(404)
 

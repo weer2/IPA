@@ -56,9 +56,12 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         case "getData":
             // App 打开时：从云端 data.json 秒取最新已抓取数据（不现场刷新）
             fetchCloudData()
-        case "refresh":
-            // 用户手动点刷新按钮：现场抓取全部站点 + 密码，完成后弹提示
-            refreshAll(manual: true)
+        case "refreshItems", "refresh":
+            // 用户手动点「刷新软件」：现场抓取最近 90 天新增 app，完成后弹提示
+            refreshItems(manual: true)
+        case "refreshPasswords":
+            // 用户手动点「刷新密码」：现场抓取全部网盘密码，完成后弹提示
+            refreshPasswords(manual: true)
         case "getCached":
             emitCachedData()
         case "passwords":
@@ -127,6 +130,12 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     private func currentMonth() -> String {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM"; return f.string(from: Date())
     }
+    /// 最近 90 天窗口起始日期（含）
+    private let windowDays = 90
+    private func sinceDateString() -> String {
+        let d = Calendar.current.date(byAdding: .day, value: -windowDays, to: Date()) ?? Date()
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: d)
+    }
     private func nowString() -> String {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f.string(from: Date())
     }
@@ -182,11 +191,18 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     }
 
     /// 刷新完成回调（manual=true 时 JS 弹"刷新完成"提示）
-    private func notifyRefreshDone(manual: Bool, count: Int) {
-        let obj: [String: Any] = ["manual": manual, "count": count, "at": nowString()]
+    private func notifyRefreshDone(manual: Bool, count: Int, kind: String = "items") {
+        let obj: [String: Any] = ["manual": manual, "count": count, "kind": kind, "at": nowString()]
         if let d = try? JSONSerialization.data(withJSONObject: obj),
            let s = String(data: d, encoding: .utf8) {
             callJS("window.onRefreshDone", s)
+        }
+    }
+    private func notifyRefreshFailed(kind: String, reason: String) {
+        let obj: [String: Any] = ["kind": kind, "reason": reason, "at": nowString()]
+        if let d = try? JSONSerialization.data(withJSONObject: obj),
+           let s = String(data: d, encoding: .utf8) {
+            callJS("window.onRefreshFailed", s)
         }
     }
 
@@ -298,7 +314,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
                     headers: ["Content-Type": "application/json"], completion: completion)
     }
 
-    private func crawl(site: String, month: String, completion: @escaping ([[String: Any]], Int) -> Void) {
+    private func crawl(site: String, since: String, completion: @escaping ([[String: Any]], Int) -> Void) {
         var visited = Set<String>()
         var items: [[String: Any]] = []
         var frontier: [(String, Int)] = [("/", 0)]
@@ -330,7 +346,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
                     let isDir = x["is_dir"] as? Bool ?? false
                     if isDir {
                         if depth < depthCap { frontier.append((full, depth + 1)) }
-                    } else if String(mod).hasPrefix(month) {
+                    } else if !mod.isEmpty && String(mod) >= since {
                         let encoded = full.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? full
                         items.append([
                             "name": name, "date": String(mod), "path": full,
@@ -349,30 +365,37 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         completion(items, visited.count)
     }
 
-    private func refreshAll(manual: Bool = true) {
-        guard let web = webView else { return }
-        let group = DispatchGroup()
-        var pwMap: [String: (String?, String)] = [:]
-        let lock = NSLock()
-        // 同步等待密码抓取完成，否则组装数据时 pwMap 为空
-        let pwSem = DispatchSemaphore(value: 0)
-        fetchAllPasswordsInto { map in
-            lock.lock(); pwMap = map; lock.unlock(); pwSem.signal()
-        }
-        _ = pwSem.wait(timeout: .now() + 20)
+    /// 从本地缓存读取现有站点（用于密码通道复用，避免刷新软件时重复抓密码）
+    private func cachedSites() -> [[String: Any]] {
+        guard let s = defaults.string(forKey: cacheDataKey),
+              let d = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let arr = obj["sites"] as? [[String: Any]] else { return [] }
+        return arr
+    }
 
+    /// 通道一：刷新软件列表（最近 90 天新增），密码沿用当前值
+    private func refreshItems(manual: Bool = true) {
+        let since = sinceDateString()
+        let cached = cachedSites()
+        let passwordOf: (String) -> (String?, String) = { site in
+            guard let s = cached.first(where: { ($0["site"] as? String) == site }) else { return (nil, "") }
+            return (s["password"] as? String, (s["password_note"] as? String) ?? "")
+        }
+        let group = DispatchGroup()
+        let lock = NSLock()
         var siteResults: [[String: Any]] = []
         for site in sites {
             group.enter()
             DispatchQueue.global().async { [weak self] in
                 guard let self = self else { group.leave(); return }
-                self.crawl(site: site, month: self.currentMonth()) { items, ndirs in
-                    let p = pwMap[site]
+                self.crawl(site: site, since: since) { items, ndirs in
+                    let p = passwordOf(site)
                     lock.lock()
                     siteResults.append([
                         "site": site, "name": self.names[site] ?? site,
                         "homepage": "https://\(site)/",
-                        "password": p?.0 ?? NSNull(), "password_note": p?.1 ?? "",
+                        "password": p.0 ?? NSNull(), "password_note": p.1,
                         "count": items.count, "items": items, "dirs_scanned": ndirs
                     ])
                     lock.unlock(); group.leave()
@@ -382,18 +405,56 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         group.notify(queue: .global()) { [weak self] in
             guard let self = self else { return }
             let ordered = self.sites.compactMap { s in siteResults.first { ($0["site"] as? String) == s } }
-            let obj: [String: Any] = ["updated_at": self.nowString(), "month": self.currentMonth(),
-                                      "sites": ordered]
+            let now = self.nowString()
+            let obj: [String: Any] = [
+                "updated_at": now, "password_updated_at": now,
+                "month": self.currentMonth(), "window_days": self.windowDays,
+                "since": since, "period_label": "最近90天新增", "sites": ordered
+            ]
             if let d = try? JSONSerialization.data(withJSONObject: obj),
                let str = String(data: d, encoding: .utf8) {
-                // 写入本地缓存 + 刷新时间
                 self.defaults.set(str, forKey: self.cacheDataKey)
                 self.defaults.set(Date(), forKey: self.cacheTimeKey)
                 self.callJS("window.onNativeData", str)
                 let total = ordered.reduce(0) { $0 + (($1["count"] as? Int) ?? 0) }
-                self.notifyRefreshDone(manual: manual, count: total)
+                self.notifyRefreshDone(manual: manual, count: total, kind: "items")
+            } else {
+                self.notifyRefreshFailed(kind: "items", reason: "数据组装失败")
             }
-            _ = web
+        }
+    }
+
+    /// 通道二：刷新网盘密码，软件列表沿用缓存不变
+    private func refreshPasswords(manual: Bool = true) {
+        fetchAllPasswordsInto { [weak self] map in
+            guard let self = self else { return }
+            var sites = self.cachedSites()
+            var got = 0
+            for i in sites.indices {
+                guard let site = sites[i]["site"] as? String, let p = map[site] else { continue }
+                sites[i]["password"] = p.0 ?? NSNull()
+                sites[i]["password_note"] = p.1
+                if p.0 != nil { got += 1 }
+            }
+            let now = self.nowString()
+            var obj: [String: Any] = ["password_updated_at": now, "sites": sites]
+            if let cachedStr = self.defaults.string(forKey: self.cacheDataKey),
+               let cdata = cachedStr.data(using: .utf8),
+               let cobj0 = (try? JSONSerialization.jsonObject(with: cdata)) as? [String: Any] {
+                var cobj = cobj0
+                cobj["password_updated_at"] = now
+                cobj["sites"] = sites
+                obj = cobj
+            }
+            if let d = try? JSONSerialization.data(withJSONObject: obj),
+               let str = String(data: d, encoding: .utf8) {
+                self.defaults.set(str, forKey: self.cacheDataKey)
+                self.defaults.set(Date(), forKey: self.cacheTimeKey)
+                self.callJS("window.onNativeData", str)
+                self.notifyRefreshDone(manual: manual, count: got, kind: "passwords")
+            } else {
+                self.notifyRefreshFailed(kind: "passwords", reason: "数据组装失败")
+            }
         }
     }
 

@@ -1,11 +1,19 @@
 # -*- coding: utf-8 -*-
-"""云端每日刷新：抓取 11 站的本月更新 + 最新密码，写入仓库根目录 data.json。
+"""云端每日刷新：抓取 11 站【最近 90 天新增】app + 最新密码，写入仓库根目录 data.json。
 由 .github/workflows/daily-refresh.yml 在每日北京时间 00:05 调用。零第三方依赖。
+软件 = 最近 90 天（含当日）modified >= since；密码 = 每次实时抓取（每日刷新）。
 """
 import sys, os, json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+WINDOW_DAYS = 90
+PERIOD_LABEL = "最近90天新增"
+
+
+def since_date():
+    return (datetime.now() - timedelta(days=WINDOW_DAYS)).strftime("%Y-%m-%d")
+
 
 # 复用同目录 server.py 的抓取实现（若不存在则用内联兜底）
 try:
@@ -30,12 +38,13 @@ except Exception:
 
 
 def main():
-    month = datetime.now().strftime("%Y-%m")
+    since = since_date()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     pwmap = {p["site"]: p for p in fetch_all_passwords()}
     sites = []
     from concurrent.futures import ThreadPoolExecutor, as_completed
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = {ex.submit(crawl_site, s, month): s for s in SITES}
+        futs = {ex.submit(crawl_site, s, since): s for s in SITES}
         for f in as_completed(futs):
             s = futs[f]
             try:
@@ -50,12 +59,19 @@ def main():
                 "errors": errs, "dirs_scanned": ndirs,
             })
     sites.sort(key=lambda x: SITES.index(x["site"]) if x["site"] in SITES else 99)
-    data = {"updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "month": month, "sites": sites}
+    data = {
+        "updated_at": now,
+        "password_updated_at": now,
+        "month": datetime.now().strftime("%Y-%m"),  # 兼容字段
+        "window_days": WINDOW_DAYS,
+        "since": since,
+        "period_label": PERIOD_LABEL,
+        "sites": sites,
+    }
     out = os.path.join(BASE, "data.json")
     with open(out, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=2)
-    print(f"[{data['updated_at']}] wrote {out}: {sum(x['count'] for x in sites)} items", flush=True)
+    print(f"[{now}] wrote {out}: {sum(x['count'] for x in sites)} items since {since}", flush=True)
 
 
 if __name__ == "__main__":

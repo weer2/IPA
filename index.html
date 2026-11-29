@@ -99,16 +99,15 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 .card .badge img{width:100%;height:100%;object-fit:contain;border-radius:14px;background:#fff}
 .info .badge img{width:100%;height:100%;object-fit:contain;border-radius:16px;background:#fff}
 .card .body{flex:1;min-width:0}
-.card .nm{font-size:15.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.card .dom{font-size:12px;color:var(--sub);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .nm-row{display:flex;align-items:center;gap:8px;min-width:0}
+.card .nm{flex:1;min-width:0;font-size:15.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .tags{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
 .tag{font-size:10.5px;padding:3px 8px;border-radius:99px;font-weight:600}
-.card .hd{position:relative;padding-right:116px}
-.card .pwd-corner{position:absolute;right:0;top:50%;transform:translateY(-50%);max-width:112px;padding:4px 9px;
-  border-radius:9px;background:#fff3e6;color:#d9761b;font-size:11px;font-weight:700;line-height:1.2;
+.card .pwd-inline{flex:0 0 auto;max-width:118px;padding:3px 8px;border-radius:9px;
+  background:#fff3e6;color:#d9761b;font-size:11px;font-weight:700;line-height:1.2;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 1px 4px rgba(217,118,27,.12)}
-.card .pwd-corner.none{background:#eef1f5;color:#94a0b2;font-weight:600}
-.card .pwd-corner:active{transform:translateY(-50%) scale(.94)}
+.card .pwd-inline.none{background:#eef1f5;color:#94a0b2;font-weight:600}
+.card .pwd-inline:active{transform:scale(.94)}
 .card .tags.stat-row{margin-top:6px}
 .tag-pwd{background:#fff3e6;color:#d9761b}
 .tag-pwd-none{background:#eef1f5;color:#7a8598}
@@ -128,10 +127,12 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 .dt-body{max-width:620px;margin:0 auto;padding:16px 16px 60px}
 .info{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px;margin-bottom:14px}
 .info .row1{display:flex;align-items:center;gap:14px}
+.info .row1>div:last-child{flex:1;min-width:0}
 .info .badge{width:56px;height:56px;border-radius:16px;display:flex;align-items:center;justify-content:center;
   font-size:28px;color:#fff;box-shadow:inset 0 -8px 18px rgba(0,0,0,.08);flex:0 0 auto}
-.info .tt{font-size:18px;font-weight:700;display:flex;align-items:center;flex-wrap:wrap;gap:8px}
-.tt-pwd{display:inline-block;background:#fff1e0;color:#d2691e;border:1px solid #ffd9a8;border-radius:9px;
+.info .tt{font-size:18px;font-weight:700;display:flex;align-items:center;flex-wrap:nowrap;gap:8px;min-width:0}
+.info .tt-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tt-pwd{display:inline-block;flex:0 0 auto;background:#fff1e0;color:#d2691e;border:1px solid #ffd9a8;border-radius:9px;
   padding:3px 10px;font-size:14px;font-weight:800;letter-spacing:1px;cursor:pointer;white-space:nowrap;font-variant-numeric:tabular-nums}
 .tt-pwd:active{transform:scale(.95)}
 .tt-pwd.none{background:#f0f3f8;color:#9aa5b6;border-color:#e2e8f0;font-size:12px;font-weight:600;cursor:default;letter-spacing:0}
@@ -554,19 +555,18 @@ function renderList(){
   html+='<div class="grp-title">'+(q?'匹配网盘':'网盘列表 · 点击查看详情')+'</div>';
   sites.forEach(function(s){var m=meta(s.site);
     var pt=s.password
-      ? '<span class="pwd-corner" onclick="event.stopPropagation();copyText(\''+jsStr(s.password)+'\',\'密码\')" title="点击复制密码">🔐 '+esc(s.password)+'</span>'
-      : '<span class="pwd-corner none">🔓 无密码</span>';
+      ? '<span class="pwd-inline" onclick="event.stopPropagation();pwdCopyAndOpenSite(\''+jsStr(s.site)+'\',\''+jsStr(s.password)+'\')" title="点击复制密码并打开网盘">🔐 '+esc(s.password)+'</span>'
+      : '<span class="pwd-inline none">🔓 无密码</span>';
     var err=(s.errors&&s.errors.length)?'<span class="tag tag-err">'+s.errors.length+' 项异常</span>':'';
     html+='<div class="card" onclick="openDetail(\''+jsStr(s.site)+'\')">'+
       '<div class="badge" style="background:'+m.g+'">'+badgeHtml(m)+'</div>'+
-      '<div class="body"><div class="hd"><div class="nm">'+esc(s.name)+'</div>'+
-      '<div class="dom">'+esc(s.site)+'</div>'+pt+'</div>'+
+      '<div class="body"><div class="nm-row"><div class="nm">'+esc(s.name)+'</div>'+pt+'</div>'+
       '<div class="tags stat-row"><span class="tag tag-cnt">新 '+s.count+' 款</span><span class="tag tag-cnt">目录 '+s.total_files+' 项</span>'+err+'</div></div>'+
       '<div class="arrow">›</div></div>'});
   if(!sites.length&&!q)html+='<div class="empty"><span class="e-ic">🔍</span>没有匹配的网盘</div>';
   html+='<div class="foot">数据源：'+esc(state.source)+' · '+esc(state.data.updated_at||"")+
         '<br>'+esc(state.data.period_label||"最近5日新增")+(state.data.since?('，自 '+esc(state.data.since)):'')+
-        ' · 共 '+total+' 款新增<br>点击网盘查看详情 · 密码一键复制</div>';
+        ' · 共 '+total+' 款新增<br>点击网盘查看详情 · 点击密码复制并打开网盘</div>';
   document.getElementById("list").innerHTML=html;
 }
 
@@ -577,14 +577,11 @@ function openDetail(site){
 }
 function renderDetail(){
   var s=state.site;if(!s)return;var m=meta(s.site);var label=state.data.period_label||"最近5日新增";
-  // 密码框放在网页链接下方，整框可点击复制
-  var pwdBlock=s.password
-    ? '<div class="pwd-box" id="pwdVal" onclick="copyText(\''+jsStr(s.password)+'\',\'密码\')" title="点击复制密码">'+
-      '<div><div class="lb">访问密码 · 点击复制</div><div class="val">🔐 '+esc(s.password)+'</div></div>'+
-      '<button class="copy" onclick="event.stopPropagation();copyText(\''+jsStr(s.password)+'\',\'密码\')">复制</button></div>'+
-      (s.password_note?'<div class="pwd-note">'+esc(s.password_note)+'</div>':'')
-    : '<div class="pwd-box"><div class="none">🔓 该网盘无密码门</div></div>'+
-      (s.password_note?'<div class="pwd-note">'+esc(s.password_note)+'</div>':'');
+  // 密码跟在名称后面同一行，点击复制并打开网盘
+  var pwdTag=s.password
+    ? '<span class="tt-pwd" id="pwdVal" onclick="pwdCopyAndOpen()" title="点击复制密码并打开网盘">🔐 '+esc(s.password)+'</span>'
+    : '<span class="tt-pwd none">🔓 无密码</span>';
+  var note=s.password_note?'<div class="pwd-note">'+esc(s.password_note)+'</div>':'';
   document.getElementById("dtTitle").textContent=s.name;
 
   // 快速跳转：新增 / 目录 / 各顶级文件夹
@@ -597,8 +594,8 @@ function renderDetail(){
 
   document.getElementById("dtBody").innerHTML=
     '<div class="info"><div class="row1"><div class="badge" style="background:'+m.g+'">'+badgeHtml(m)+'</div>'+
-      '<div><div class="tt">'+esc(s.name)+'</div><div class="dd"><a href="javascript:void(0)" onclick="openUrl(\''+jsStr(s.homepage)+'\')">'+esc(s.homepage)+' ↗</a></div></div></div>'+
-      pwdBlock+'</div>'+jump+
+      '<div><div class="tt"><span class="tt-name">'+esc(s.name)+'</span>'+pwdTag+'</div><div class="dd"><a href="javascript:void(0)" onclick="openUrl(\''+jsStr(s.homepage)+'\')">'+esc(s.homepage)+' ↗</a></div></div></div>'+
+      note+'</div>'+jump+
     '<div class="stat" id="secNew"><span class="n">'+s.count+'</span><span class="l">款 '+label+'软件 ↓ 按日期最新排序</span></div>'+
     '<div id="items"></div><div class="more" id="more"></div>'+
     '<div class="stat" id="secTree"><span class="n">'+(s.total_files||0)+'</span><span class="l">项文件 · 完整目录树（密码目录已跳过）</span></div>'+
@@ -613,6 +610,11 @@ function renderErrors(s){
 function pwdCopyAndOpen(){var s=state.site;if(!s)return;
   if(s.password)copyText(s.password,"密码");
   if(s.homepage)openUrl(s.homepage);
+}
+function pwdCopyAndOpenSite(site,pwd){
+  if(pwd)copyText(pwd,"密码");
+  var s=(state.data.sites||[]).filter(function(x){return x.site===site})[0];
+  if(s&&s.homepage)openUrl(s.homepage);
 }
 function goAnchor(id){var el=document.getElementById(id);if(el)el.scrollIntoView({behavior:"smooth",block:"start"})}
 function renderItems(){

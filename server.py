@@ -31,6 +31,10 @@ SITES = [
     "gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
     "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
     "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com",
+    # 新增：截图清单（已存在的域名不重复添加）
+    "pan.dumpapp.com", "pan.iosku.top", "pan.xyyh.xyz", "al.chirmyram.com",
+    "pan.drophere.info", "pan.v200dd.top", "pan.wxazf.com", "p.aoo.pub",
+    "pan.312752.cn",
 ]
 NAMES = {
     "gfm.zgios.cn": "宅哥技术网盘", "alist.aifengzhushou.cn": "爱锋助手ios网盘",
@@ -39,7 +43,14 @@ NAMES = {
     "wp.iosqh.top": "情海网盘", "pan.iosi.vip": "平凡网盘",
     "alist.jiejingfan.vip": "晴天网盘", "alist.5-6.vip": "小胡爱折腾工具箱",
     "share.nyxz166.com": "An南拥夏栀",
+    "pan.dumpapp.com": "DumpApp云盘", "pan.iosku.top": "iOS库",
+    "pan.xyyh.xyz": "知云网盘（xyz网盘）", "al.chirmyram.com": "七米蓝网盘",
+    "pan.drophere.info": "兔子网盘", "pan.v200dd.top": "小熊网盘（V200网盘）",
+    "pan.wxazf.com": "爱转发网盘", "p.aoo.pub": "黑科技网盘",
+    "pan.312752.cn": "果粉猫网盘",
 }
+# 这些目录在任何站点都不抓取（5日新增 + 完整目录树均屏蔽）
+EXCLUDED_DIRS = ["全球资源 - Global resources"]
 FIXED_PW = {
     "alist.aifengzhushou.cn": ("9999", "前端硬编码 / 固定"),
     "pan.yeziku.cn": ("79326", "前端硬编码 / 固定"),
@@ -50,6 +61,15 @@ NO_PW = {
     "wp.iosqh.top": (None, "会员专区为后端目录密码 / 根目录公开"),
     "pan.iosi.vip": (None, "未发现密码门 / 直接访问"),
     "share.nyxz166.com": (None, "未发现密码门 / 直接访问"),
+    "pan.dumpapp.com": (None, "未发现密码门 / 直接访问"),
+    "pan.iosku.top": (None, "未发现密码门 / 直接访问"),
+    "pan.xyyh.xyz": (None, "未发现密码门 / 直接访问"),
+    "al.chirmyram.com": (None, "公开仓库 / 直接访问"),
+    "pan.drophere.info": (None, "未发现密码门 / 直接访问"),
+    "pan.v200dd.top": (None, "未发现密码门 / 直接访问"),
+    "pan.wxazf.com": (None, "未发现密码门 / 直接访问"),
+    "p.aoo.pub": (None, "未发现密码门 / 直接访问"),
+    "pan.312752.cn": (None, "未发现密码门 / 直接访问"),
 }
 
 WINDOW_DAYS = 5
@@ -266,6 +286,9 @@ def crawl_site_full(site, since="", max_dirs=2500, depth_cap=6, workers=10):
                 with lock:
                     if p in seen:
                         continue
+                    # 全局屏蔽目录：不抓取、不计入 5 日新增、不进入完整目录树
+                    if any("/" + e + "/" in (p + "/") for e in EXCLUDED_DIRS):
+                        continue
                     seen.add(p)
                     if not isinstance(j, dict) or j.get("code") != 200:
                         errs.append(f"{p}:{j.get('code') if isinstance(j, dict) else 'err'}")
@@ -284,6 +307,8 @@ def crawl_site_full(site, since="", max_dirs=2500, depth_cap=6, workers=10):
                         full = p.rstrip("/") + "/" + nm
                         mod = (x.get("modified") or "")[:10]
                         if x.get("is_dir"):
+                            if nm in EXCLUDED_DIRS:
+                                continue
                             nodes[full] = {"n": nm, "p": full, "t": "d", "c": []}
                             if d < depth_cap:
                                 frontier.append((full, d + 1))

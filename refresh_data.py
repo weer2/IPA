@@ -25,7 +25,10 @@ try:
 except Exception:
     SITES = ["gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
              "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
-             "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com"]
+             "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com",
+             "pan.dumpapp.com", "pan.iosku.top", "pan.xyyh.xyz", "al.chirmyram.com",
+             "pan.drophere.info", "pan.v200dd.top", "pan.wxazf.com", "p.aoo.pub",
+             "pan.312752.cn"]
     NAMES = {s: s for s in SITES}
     NO_PW = {}
     crawl_site_full = lambda *a, **k: ([], [], 0, [], 0)

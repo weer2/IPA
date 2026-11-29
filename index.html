@@ -292,12 +292,14 @@ function copyText(txt,label){function ok(){toast("已复制"+(label?(" "+label):
     try{document.execCommand("copy");ok()}catch(e){toast("复制失败，请长按选择")}document.body.removeChild(ta)}
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(ok).catch(fb)}else fb()}
 function openUrl(u){var w=window.open(u,"_blank");if(!w)location.href=u}
-/* 原网盘文件网址：AList /d/<path>，密码随 site 附带以便直接打开 */
+/* 原网盘“下载前”文件页：https://<site>/<完整路径>（AList 前端页面，不触发直链下载）
+   实际下载请点“下载”按钮：原生实时取 raw_url 后保存并分享。 */
+function encodePath(p){
+  p=String(p||"");if(p.charAt(0)!=="/")p="/"+p;
+  return p.split("/").map(function(seg){return seg?encodeURIComponent(seg):seg}).join("/");
+}
 function openFileUrl(site,path,name){
-  var s=(state.data.sites||[]).filter(function(x){return x.site===site})[0]||{};
-  var p=String(path||"");if(p.charAt(0)!=="/")p="/"+p;
-  var url="https://"+site+"/d"+encodeURI(p);
-  if(s.password)url+="?password="+encodeURIComponent(s.password);
+  var url="https://"+site+encodePath(path);
   openUrl(url);
 }
 

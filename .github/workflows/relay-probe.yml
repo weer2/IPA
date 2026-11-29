@@ -1,0 +1,75 @@
+name: Relay Probe (GitHub egress)
+
+# 用 GitHub Actions 出口探测两个目标：
+#  1) wp.sha0p.cn   —— 本机出口 IP 被拉黑，用 Runner 出口抓取完整目录树，写入 relay_sha0p.json
+#  2) alist.91ios.fun —— 检查 Runner 出口的访客门禁状态与文件接口，写入 relay_91_probe.json
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '35 16 * * *'   # 北京时间 00:35，紧随每日刷新
+
+permissions:
+  contents: write
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Probe with GitHub runner egress
+        run: |
+          python - <<'PY'
+          import json, urllib.request, urllib.error, http.cookiejar, ssl, sys
+          from datetime import datetime, timedelta
+          sys.path.insert(0, '.')
+          import server as srv
+
+          out = {'at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+
+          try:
+              since = (datetime.now() - timedelta(days=5)).strftime('%Y-%m-%d')
+              recent, tree, ndirs, errs, total = srv.crawl_site_full('wp.sha0p.cn', since)
+              out['sha0p'] = {'ok': True, 'recent': recent, 'tree': tree,
+                              'dirs': ndirs, 'errors': errs, 'total_files': total,
+                              'password': srv.NO_PW.get('wp.sha0p.cn', [None, ''])[0]}
+          except Exception as e:
+              out['sha0p'] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:300]}
+
+          try:
+              cj = http.cookiejar.CookieJar()
+              op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+              base = 'https://alist.91ios.fun'
+              def call(path, data=None):
+                  body = json.dumps(data).encode() if data is not None else None
+                  req = urllib.request.Request(base + path, data=body,
+                        headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+                  r = op.open(req, timeout=25)
+                  return json.loads(r.read(200000).decode('utf-8', 'replace'))
+              st = call('/api/access/status')
+              fs = call('/api/fs/list', {'path': '/', 'password': '', 'page': 1, 'per_page': 5})
+              me = call('/api/me')
+              out['91'] = {'status': st, 'fs': fs, 'me': me,
+                           'cookies': [c.name for c in cj]}
+          except Exception as e:
+              out['91'] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:300]}
+
+          with open('relay_probe.json', 'w', encoding='utf-8') as fp:
+              json.dump(out, fp, ensure_ascii=False, separators=(',', ':'))
+          print('sha0p ok:', out['sha0p'].get('ok'),
+                'files:', out['sha0p'].get('total_files'),
+                '91 fs code:', out['91'].get('fs', {}).get('code'))
+          PY
+
+      - name: Commit relay results
+        run: |
+          git config user.name "weer2"
+          git config user.email "weer2@users.noreply.github.com"
+          git add -f relay_probe.json
+          if git diff --cached --quiet; then echo "no changes"; else
+            git commit -m "chore: relay probe from GitHub egress"
+            git push
+          fi

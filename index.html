@@ -91,7 +91,7 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 
 .list{padding:0 16px 30px}
 .grp-title{font-size:12px;color:var(--sub);font-weight:600;letter-spacing:1px;margin:14px 6px 10px;text-transform:uppercase}
-.card{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);margin-bottom:12px;
+.card{position:relative;background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);margin-bottom:12px;
   padding:15px 16px;display:flex;align-items:center;gap:13px;cursor:pointer;transition:transform .15s}
 .card:active{transform:scale(.985)}
 .card .badge{width:48px;height:48px;border-radius:14px;flex:0 0 auto;display:flex;align-items:center;
@@ -103,6 +103,13 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 .card .dom{font-size:12px;color:var(--sub);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .tags{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
 .tag{font-size:10.5px;padding:3px 8px;border-radius:99px;font-weight:600}
+.card .pwd-corner{position:absolute;right:34px;top:13px;max-width:108px;padding:3px 8px;border-radius:9px;
+  background:#fff3e6;color:#d9761b;font-size:11px;font-weight:700;line-height:1.2;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;box-shadow:0 1px 4px rgba(217,118,27,.12)}
+.card .pwd-corner.none{background:#eef1f5;color:#94a0b2;font-weight:600}
+.card .pwd-corner:active{transform:scale(.94)}
+.card .body{padding-right:112px}
+.card .tags.stat-row{margin-top:5px}
 .tag-pwd{background:#fff3e6;color:#d9761b}
 .tag-pwd-none{background:#eef1f5;color:#7a8598}
 .tag-cnt{background:var(--blue-soft);color:var(--blue)}
@@ -492,12 +499,15 @@ function renderList(){
 
   html+='<div class="grp-title">'+(q?'匹配网盘':'网盘列表 · 点击查看详情')+'</div>';
   sites.forEach(function(s){var m=meta(s.site);
-    var pt=s.password?'<span class="tag tag-pwd" style="cursor:pointer" onclick="event.stopPropagation();copyText(\''+jsStr(s.password)+'\',\'密码\')" title="点击复制密码">🔐 '+esc(s.password)+'</span>':'<span class="tag tag-pwd-none">🔓 无密码门</span>';
+    var pt=s.password
+      ? '<span class="pwd-corner" onclick="event.stopPropagation();copyText(\''+jsStr(s.password)+'\',\'密码\')" title="点击复制密码">🔐 '+esc(s.password)+'</span>'
+      : '<span class="pwd-corner none">🔓 无密码</span>';
     var err=(s.errors&&s.errors.length)?'<span class="tag tag-err">'+s.errors.length+' 项异常</span>':'';
     html+='<div class="card" onclick="openDetail(\''+jsStr(s.site)+'\')">'+
       '<div class="badge" style="background:'+m.g+'">'+badgeHtml(m)+'</div>'+
-      '<div class="body"><div class="nm">'+esc(s.name)+'</div><div class="dom">'+esc(s.site)+'</div>'+
-      '<div class="tags">'+pt+'<span class="tag tag-cnt">新 '+s.count+' 款</span><span class="tag tag-cnt">目录 '+s.total_files+' 项</span>'+err+'</div></div>'+
+      pt+
+      '<div class="body"><div class="nm">'+esc(s.name)+'</div>'+
+      '<div class="tags stat-row"><span class="tag tag-cnt">新 '+s.count+' 款</span><span class="tag tag-cnt">目录 '+s.total_files+' 项</span>'+err+'</div></div>'+
       '<div class="arrow">›</div></div>'});
   if(!sites.length&&!q)html+='<div class="empty"><span class="e-ic">🔍</span>没有匹配的网盘</div>';
   html+='<div class="foot">数据源：'+esc(state.source)+' · '+esc(state.data.updated_at||"")+

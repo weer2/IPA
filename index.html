@@ -103,13 +103,13 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 .card .dom{font-size:12px;color:var(--sub);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .tags{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
 .tag{font-size:10.5px;padding:3px 8px;border-radius:99px;font-weight:600}
-.card .pwd-corner{position:absolute;right:34px;top:13px;max-width:108px;padding:3px 8px;border-radius:9px;
-  background:#fff3e6;color:#d9761b;font-size:11px;font-weight:700;line-height:1.2;white-space:nowrap;
-  overflow:hidden;text-overflow:ellipsis;box-shadow:0 1px 4px rgba(217,118,27,.12)}
+.card .hd{position:relative;padding-right:116px}
+.card .pwd-corner{position:absolute;right:0;top:50%;transform:translateY(-50%);max-width:112px;padding:4px 9px;
+  border-radius:9px;background:#fff3e6;color:#d9761b;font-size:11px;font-weight:700;line-height:1.2;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 1px 4px rgba(217,118,27,.12)}
 .card .pwd-corner.none{background:#eef1f5;color:#94a0b2;font-weight:600}
-.card .pwd-corner:active{transform:scale(.94)}
-.card .body{padding-right:112px}
-.card .tags.stat-row{margin-top:5px}
+.card .pwd-corner:active{transform:translateY(-50%) scale(.94)}
+.card .tags.stat-row{margin-top:6px}
 .tag-pwd{background:#fff3e6;color:#d9761b}
 .tag-pwd-none{background:#eef1f5;color:#7a8598}
 .tag-cnt{background:var(--blue-soft);color:var(--blue)}
@@ -211,6 +211,23 @@ body{padding-bottom:env(safe-area-inset-bottom)}
   background:rgba(28,35,48,.92);color:#fff;padding:12px 20px;border-radius:99px;font-size:13px;z-index:100;
   opacity:0;pointer-events:none;transition:.25s;white-space:nowrap;max-width:88%;overflow:hidden;text-overflow:ellipsis}
 .toast.show{opacity:1;transform:translate(-50%,0)}
+/* 下载进度面板 */
+.dl-panel{position:fixed;left:16px;right:16px;bottom:calc(env(safe-area-inset-bottom) + 16px);z-index:90;
+  background:rgba(28,35,48,.96);color:#fff;border-radius:16px;padding:12px 14px;
+  box-shadow:0 10px 30px rgba(0,0,0,.36);display:none}
+.dl-panel.show{display:block}
+.dl-top{display:flex;align-items:center;gap:8px}
+.dl-name{flex:1;font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dl-x{border:none;background:rgba(255,255,255,.16);color:#fff;border-radius:50%;width:24px;height:24px;
+  font-size:15px;line-height:1;cursor:pointer;flex:0 0 auto}
+.dl-track{height:7px;border-radius:99px;background:rgba(255,255,255,.18);margin-top:9px;overflow:hidden}
+.dl-fill{height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#4f9cf9,#7bd0ff);transition:width .2s}
+.dl-panel.ok .dl-fill{background:linear-gradient(90deg,#2fb37a,#5fe0a6)}
+.dl-panel.err .dl-fill{background:linear-gradient(90deg,#e05252,#ff8f8f)}
+.dl-foot{display:flex;justify-content:space-between;gap:10px;font-size:11px;color:rgba(255,255,255,.75);margin-top:7px}
+.dl-foot .dl-status{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dl-foot .dl-pct{font-variant-numeric:tabular-nums;font-weight:700;color:#fff}
+.dl-panel.err .dl-status{color:#ffb3b3}
 </style>
 </head>
 <body>
@@ -255,6 +272,12 @@ body{padding-bottom:env(safe-area-inset-bottom)}
   <input id="proxyIn" placeholder="例如 http://192.168.1.10:8765" autocomplete="off" autocapitalize="off">
   <div class="row"><button class="save" id="proxySave">保存并连接</button><button class="cancel" id="proxyCancel">取消</button></div>
   <div class="hint">iOS 原生壳自动读取云端数据，无需填写代理。代理启动：python server.py --port 8765</div>
+</div>
+
+<div class="dl-panel" id="dlPanel">
+  <div class="dl-top"><span class="dl-name" id="dlName"></span><button class="dl-x" onclick="dlHide()">×</button></div>
+  <div class="dl-track"><div class="dl-fill" id="dlFill"></div></div>
+  <div class="dl-foot"><span class="dl-status" id="dlStatus"></span><span class="dl-pct" id="dlPct">0%</span></div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -344,9 +367,40 @@ window.__pushDataChunk=function(s,i,n){
   __dataChunks[i]=s;
   if(i===n-1){var all=__dataChunks.join("");__dataChunks=[];window.onNativeData(all)}
 };
-window.onDownloadStart=function(name){toast("正在下载："+name)};
-window.onDownloadDone=function(name){toast("已保存，请在「文件」App 中查看")};
-window.onDownloadError=function(msg){toast("下载失败："+(msg||"请稍后重试"))};
+/* 下载进度面板：原生桥回调 onDownloadStart / Progress / Done / Error */
+var dlHideTimer=null;
+function dlHide(){var p=document.getElementById("dlPanel");if(p)p.classList.remove("show");
+  if(dlHideTimer){clearTimeout(dlHideTimer);dlHideTimer=null}}
+function dlPanelShow(name,status,pct,cls){
+  var p=document.getElementById("dlPanel");if(!p)return;
+  if(dlHideTimer){clearTimeout(dlHideTimer);dlHideTimer=null}
+  p.className="dl-panel show"+(cls?" "+cls:"");
+  document.getElementById("dlName").textContent=name||"下载文件";
+  document.getElementById("dlStatus").textContent=status||"";
+  document.getElementById("dlPct").textContent=Math.round(pct||0)+"%";
+  document.getElementById("dlFill").style.width=(pct||0)+"%";
+}
+window.onDownloadStart=function(name){dlPanelShow(name,"正在获取下载直链…",0,"")};
+window.onDownloadProgress=function(p){
+  var panel=document.getElementById("dlPanel");
+  if(!panel||!panel.classList.contains("show")||panel.classList.contains("err")||panel.classList.contains("ok"))return;
+  var n=parseFloat(p)||0;if(n<0)n=0;if(n>100)n=100;
+  document.getElementById("dlFill").style.width=n+"%";
+  document.getElementById("dlPct").textContent=Math.round(n)+"%";
+  document.getElementById("dlStatus").textContent="正在下载…"+(n>=99?" 正在整理文件":"");
+};
+window.onDownloadDone=function(name){
+  dlPanelShow(name,"下载完成，请在「文件」App 中查看",100,"ok");
+  toast("已保存，请在「文件」App 中查看");
+  dlHideTimer=setTimeout(dlHide,4000);
+};
+window.onDownloadError=function(msg){
+  var panel=document.getElementById("dlPanel");
+  var nm=panel?document.getElementById("dlName").textContent:"下载文件";
+  var pct=panel?(parseFloat(document.getElementById("dlPct"))||0):0;
+  dlPanelShow(nm,"下载失败："+(msg||"请稍后重试"),pct,"err");
+  dlHideTimer=setTimeout(dlHide,10000);
+};
 
 /* 下载：点击时实时取 raw_url（原生下载后本地分享，规避浏览器标记域名） */
 function requestDownload(site,path,name){
@@ -505,8 +559,8 @@ function renderList(){
     var err=(s.errors&&s.errors.length)?'<span class="tag tag-err">'+s.errors.length+' 项异常</span>':'';
     html+='<div class="card" onclick="openDetail(\''+jsStr(s.site)+'\')">'+
       '<div class="badge" style="background:'+m.g+'">'+badgeHtml(m)+'</div>'+
-      pt+
-      '<div class="body"><div class="nm">'+esc(s.name)+'</div>'+
+      '<div class="body"><div class="hd"><div class="nm">'+esc(s.name)+'</div>'+
+      '<div class="dom">'+esc(s.site)+'</div>'+pt+'</div>'+
       '<div class="tags stat-row"><span class="tag tag-cnt">新 '+s.count+' 款</span><span class="tag tag-cnt">目录 '+s.total_files+' 项</span>'+err+'</div></div>'+
       '<div class="arrow">›</div></div>'});
   if(!sites.length&&!q)html+='<div class="empty"><span class="e-ic">🔍</span>没有匹配的网盘</div>';
@@ -523,13 +577,14 @@ function openDetail(site){
 }
 function renderDetail(){
   var s=state.site;if(!s)return;var m=meta(s.site);var label=state.data.period_label||"最近5日新增";
-  // 密码内联显示在网盘名称后，点击=复制+跳转原网盘
-  var pwdTag=s.password
-    ? '<span class="tt-pwd" id="pwdVal" onclick="pwdCopyAndOpen()" title="点击复制密码并打开网盘">🔐 '+esc(s.password)+'</span>'
-    : '<span class="tt-pwd none">🔓 无密码</span>';
+  // 密码框放在网页链接下方，整框可点击复制
   var pwdBlock=s.password
-    ? '<div class="pwd-note" style="margin-top:2px">'+esc(s.password_note||"")+' · 点击名称后的密码即可复制并打开官网</div>'
-    : '<div class="pwd-note" style="margin-top:2px">'+esc(s.password_note||"")+'</div>';
+    ? '<div class="pwd-box" id="pwdVal" onclick="copyText(\''+jsStr(s.password)+'\',\'密码\')" title="点击复制密码">'+
+      '<div><div class="lb">访问密码 · 点击复制</div><div class="val">🔐 '+esc(s.password)+'</div></div>'+
+      '<button class="copy" onclick="event.stopPropagation();copyText(\''+jsStr(s.password)+'\',\'密码\')">复制</button></div>'+
+      (s.password_note?'<div class="pwd-note">'+esc(s.password_note)+'</div>':'')
+    : '<div class="pwd-box"><div class="none">🔓 该网盘无密码门</div></div>'+
+      (s.password_note?'<div class="pwd-note">'+esc(s.password_note)+'</div>':'');
   document.getElementById("dtTitle").textContent=s.name;
 
   // 快速跳转：新增 / 目录 / 各顶级文件夹
@@ -542,7 +597,7 @@ function renderDetail(){
 
   document.getElementById("dtBody").innerHTML=
     '<div class="info"><div class="row1"><div class="badge" style="background:'+m.g+'">'+badgeHtml(m)+'</div>'+
-      '<div><div class="tt">'+esc(s.name)+pwdTag+'</div><div class="dd"><a href="javascript:void(0)" onclick="openUrl(\''+jsStr(s.homepage)+'\')">'+esc(s.homepage)+' ↗</a></div></div></div>'+
+      '<div><div class="tt">'+esc(s.name)+'</div><div class="dd"><a href="javascript:void(0)" onclick="openUrl(\''+jsStr(s.homepage)+'\')">'+esc(s.homepage)+' ↗</a></div></div></div>'+
       pwdBlock+'</div>'+jump+
     '<div class="stat" id="secNew"><span class="n">'+s.count+'</span><span class="l">款 '+label+'软件 ↓ 按日期最新排序</span></div>'+
     '<div id="items"></div><div class="more" id="more"></div>'+

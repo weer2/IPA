@@ -373,7 +373,10 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    // MARK: - 下载（实时直链 + 原生下载 + 系统分享，规避 Safari 标记域名）
+    /// 下载进度节流状态（跨线程安全）
+    private final class ProgressBox: @unchecked Sendable { var value: Int = -1 }
+
+    // MARK: - 下载（实时直链 + 原生下载 + 进度回调 + 详细报错 + 系统分享）
     private func downloadFile(site: String, path: String, name: String) {
         callJS("window.onDownloadStart", name)
         let body: [String: Any] = ["path": path, "password": ""]
@@ -382,20 +385,61 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
             self.requestJSON("https://\(site)/api/fs/get", method: "POST", json: body,
                     headers: ["Content-Type": "application/json"]) { [weak self] obj in
             guard let self = self else { return }
-            guard let obj = obj, let code = obj["code"] as? Int, code == 200,
-                  let data = obj["data"] as? [String: Any],
-                  let raw = data["raw_url"] as? String,
-                  let url = URL(string: raw) else {
-                self.callJS("window.onDownloadError", "无法获取下载直链（可能需要密码）")
+            guard let obj = obj else {
+                self.callJS("window.onDownloadError", "无法连接网盘服务器")
                 return
             }
-            let task = self.downloadSession.downloadTask(with: url) { tmp, resp, err in
-                guard let tmp = tmp, err == nil else {
-                    self.callJS("window.onDownloadError", err?.localizedDescription ?? "下载失败")
+            if let code = obj["code"] as? Int, code != 200 {
+                let msg = (obj["message"] as? String) ?? "服务器返回 \(code)"
+                self.callJS("window.onDownloadError", "直链获取失败：\(msg)")
+                return
+            }
+            guard let data = obj["data"] as? [String: Any],
+                  let raw = data["raw_url"] as? String, !raw.isEmpty,
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                self.callJS("window.onDownloadError", "下载链接无效或需要密码")
+                return
+            }
+            let lastPct = ProgressBox()
+            let task = self.downloadSession.downloadTask(with: url,
+                    progress: { [weak self] progress in
+                        let f = progress.fractionCompleted
+                        guard f.isFinite else { return }
+                        let pct = Int((f * 100).rounded())
+                        guard pct != lastPct.value, pct % 2 == 0 || pct == 100 else { return }
+                        lastPct.value = pct
+                        self?.callJS("window.onDownloadProgress", "\(pct)")
+                    },
+                    completionHandler: { [weak self] tmp, resp, err in
+                guard let self = self else { return }
+                if let err = err {
+                    self.callJS("window.onDownloadError", err.localizedDescription)
+                    return
+                }
+                guard let tmp = tmp else {
+                    self.callJS("window.onDownloadError", "下载中断，未收到文件")
                     return
                 }
                 if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-                    self.callJS("window.onDownloadError", "HTTP \(http.statusCode)")
+                    var detail = ""
+                    if let handle = FileHandle(forReadingAtPath: tmp.path) {
+                        let data = handle.readData(ofLength: 300)
+                        handle.closeFile()
+                        if let text = String(data: data, encoding: .utf8) {
+                            let clean = text
+                                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty { detail = " · \(String(clean.prefix(60)))" }
+                        }
+                    }
+                    self.callJS("window.onDownloadError", self.httpError(http.statusCode) + detail)
+                    return
+                }
+                let size = (try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.intValue ?? 0
+                if size == 0 {
+                    self.callJS("window.onDownloadError", "下载内容为空，链接可能已失效")
                     return
                 }
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -408,13 +452,14 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
                     self.callJS("window.onDownloadError", error.localizedDescription)
                     return
                 }
+                self.callJS("window.onDownloadProgress", "100")
+                self.callJS("window.onDownloadDone", safeName)
                 DispatchQueue.main.async {
-                    self.callJS("window.onDownloadDone", safeName)
                     let avc = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
                     avc.popoverPresentationController?.sourceView = self.webView
                     self.controller?.present(avc, animated: true, completion: nil)
                 }
-            }
+            })
             task.resume()
         }
         }
@@ -425,6 +470,19 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
             }
         } else {
             getRaw()
+        }
+    }
+
+    private func httpError(_ code: Int) -> String {
+        switch code {
+        case 401: return "需要登录或密码（HTTP 401）"
+        case 403: return "服务器拒绝访问（HTTP 403）"
+        case 404: return "文件不存在或链接已失效（HTTP 404）"
+        case 408: return "下载超时（HTTP 408）"
+        case 429: return "请求过于频繁（HTTP 429）"
+        case 456: return "站点拒绝了当前网络（HTTP 456）"
+        case 500...599: return "服务器错误（HTTP \(code)）"
+        default: return "HTTP \(code)"
         }
     }
 }

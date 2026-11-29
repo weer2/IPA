@@ -1,0 +1,39 @@
+name: 91 Gate Retry (6h)
+
+# 91网盘使用 OpenList 访客门禁（广告解锁，没有密码）。
+# 每 6 小时探测一次：若站点处于 global_unlocked / 已验证 / 广告订单完成窗口，
+# 立即重跑全量抓取，补上当日 00:05 因门禁失败而缺的数据。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '35 */6 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Probe 91 gate and refresh if unlocked
+        run: python gate91_retry.py
+
+      - name: Commit refreshed data
+        run: |
+          git config user.name "weer2"
+          git config user.email "weer2@users.noreply.github.com"
+          git add -f data.json cloud_status.json
+          if git diff --cached --quiet; then
+            echo "no changes"
+          else
+            git commit -m "chore: 91 gate unlocked - refresh data"
+            git push
+          fi

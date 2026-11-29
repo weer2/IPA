@@ -21,7 +21,10 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     private let sites = [
         "gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
         "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
-        "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com"
+        "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com",
+        "pan.iosku.top", "pan.xyyh.xyz", "pan.drophere.info", "pan.v200dd.top",
+        "pan.wxazf.com", "pan.puaaa.cn", "alist.91ios.fun", "wp.sha0p.cn",
+        "pan.586226.xyz"
     ]
     private let fixedPW: [String: (String?, String)] = [
         "alist.aifengzhushou.cn": ("9999", "前端硬编码 / 固定"),
@@ -30,7 +33,8 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         "alist.jiejingfan.vip": ("0000", "前端硬编码 / 固定"),
         "wp.iosqh.top": (nil, "会员专区为后端目录密码 / 根目录公开"),
         "pan.iosi.vip": (nil, "未发现密码门 / 直接访问"),
-        "share.nyxz166.com": (nil, "未发现密码门 / 直接访问")
+        "share.nyxz166.com": (nil, "未发现密码门 / 直接访问"),
+        "alist.91ios.fun": (nil, "OpenList 访客门禁 / 无密码，需广告验证")
     ]
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -238,6 +242,10 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
                 self?.emitPassword(site: site, password: $0, note: "前端硬编码 / 站方不定时更新")
             }
         case "alist.5-6.vip": fetch56 { [weak self] in self?.emitPassword(site: site, password: $0, note: "密码接口 / 每日轮换") }
+        case "wp.sha0p.cn":
+            fetchHomePW(site, pattern: "correctPassword\\s*:\\s*[\"']([^\"']+)[\"']") { [weak self] in
+                self?.emitPassword(site: site, password: $0 ?? "321232", note: "前端 pageConfig.correctPassword")
+            }
         default: emitPassword(site: site, password: nil, note: "")
         }
     }
@@ -303,11 +311,56 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
+    // MARK: - 91网盘访客门禁：状态 → 广告订单 → 轮询，复用 shared cookie
+    private func prepare91Gate(completion: @escaping (Bool) -> Void) {
+        let base = "https://alist.91ios.fun"
+        requestJSON(base + "/api/access/status") { [weak self] obj in
+            guard let self = self, let o = obj, let d = o["data"] as? [String: Any] else {
+                completion(false); return
+            }
+            let gate = d["gate"] as? [String: Any] ?? [:]
+            let ad = d["ad"] as? [String: Any] ?? [:]
+            if gate["enabled"] as? Bool == false || gate["verified"] as? Bool == true ||
+               ad["gate_unlocked"] as? Bool == true || ad["global_unlocked"] as? Bool == true {
+                completion(true); return
+            }
+            if gate["password_enabled"] as? Bool == true { completion(false); return }
+            self.requestJSON(base + "/api/access/ad/create", method: "POST",
+                             json: ["path": "/", "actions": ["gate_access"]]) { r in
+                let rd = (r?["data"] as? [String: Any]) ?? [:]
+                if rd["unlocked"] as? Bool == true || rd["gate_unlocked"] as? Bool == true {
+                    completion(true); return
+                }
+                guard let oid = rd["order_id"] as? String else { completion(false); return }
+                let poll = max(1, (rd["poll_seconds"] as? Int) ?? 3)
+                self.poll91Order(base + "/api/access/ad/status/" + oid, poll: poll, tries: 6) { ok in
+                    completion(ok)
+                }
+            }
+        }
+    }
+    private func poll91Order(_ url: String, poll: Int, tries: Int, completion: @escaping (Bool) -> Void) {
+        if tries <= 0 { completion(false); return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(poll)) { [weak self] in
+            guard let self = self else { completion(false); return }
+            self.requestJSON(url) { obj in
+                let d = (obj?["data"] as? [String: Any]) ?? [:]
+                if d["unlocked"] as? Bool == true || d["gate_unlocked"] as? Bool == true {
+                    completion(true)
+                } else {
+                    self.poll91Order(url, poll: poll, tries: tries - 1, completion: completion)
+                }
+            }
+        }
+    }
+
     // MARK: - 下载（实时直链 + 原生下载 + 系统分享，规避 Safari 标记域名）
     private func downloadFile(site: String, path: String, name: String) {
         callJS("window.onDownloadStart", name)
         let body: [String: Any] = ["path": path, "password": ""]
-        requestJSON("https://\(site)/api/fs/get", method: "POST", json: body,
+        let getRaw: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.requestJSON("https://\(site)/api/fs/get", method: "POST", json: body,
                     headers: ["Content-Type": "application/json"]) { [weak self] obj in
             guard let self = self else { return }
             guard let obj = obj, let code = obj["code"] as? Int, code == 200,
@@ -344,6 +397,15 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
                 }
             }
             task.resume()
+        }
+        }
+        if site == "alist.91ios.fun" {
+            prepare91Gate { [weak self] ok in
+                if ok { getRaw() }
+                else { self?.callJS("window.onDownloadError", "91网盘需微信广告验证后下载") }
+            }
+        } else {
+            getRaw()
         }
     }
 }

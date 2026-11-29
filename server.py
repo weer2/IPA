@@ -31,10 +31,11 @@ SITES = [
     "gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
     "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
     "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com",
-    # 新增：截图清单（已存在的域名不重复添加）
-    "pan.dumpapp.com", "pan.iosku.top", "pan.xyyh.xyz", "al.chirmyram.com",
-    "pan.drophere.info", "pan.v200dd.top", "pan.wxazf.com", "p.aoo.pub",
-    "pan.312752.cn",
+    # 截图清单（已存在的域名不重复添加）
+    "pan.iosku.top", "pan.xyyh.xyz", "pan.drophere.info", "pan.v200dd.top",
+    "pan.wxazf.com",
+    # 本轮新增
+    "pan.puaaa.cn", "alist.91ios.fun", "wp.sha0p.cn", "pan.586226.xyz",
 ]
 NAMES = {
     "gfm.zgios.cn": "宅哥技术网盘", "alist.aifengzhushou.cn": "爱锋助手ios网盘",
@@ -43,11 +44,11 @@ NAMES = {
     "wp.iosqh.top": "情海网盘", "pan.iosi.vip": "平凡网盘",
     "alist.jiejingfan.vip": "晴天网盘", "alist.5-6.vip": "小胡爱折腾工具箱",
     "share.nyxz166.com": "An南拥夏栀",
-    "pan.dumpapp.com": "DumpApp云盘", "pan.iosku.top": "iOS库",
-    "pan.xyyh.xyz": "知云网盘（xyz网盘）", "al.chirmyram.com": "七米蓝网盘",
+    "pan.iosku.top": "iOS库", "pan.xyyh.xyz": "知云网盘（xyz网盘）",
     "pan.drophere.info": "兔子网盘", "pan.v200dd.top": "小熊网盘（V200网盘）",
-    "pan.wxazf.com": "爱转发网盘", "p.aoo.pub": "黑科技网盘",
-    "pan.312752.cn": "果粉猫网盘",
+    "pan.wxazf.com": "爱转发网盘",
+    "pan.puaaa.cn": "甜甜网盘", "alist.91ios.fun": "91网盘",
+    "wp.sha0p.cn": "DaPeng网盘", "pan.586226.xyz": "知舟网盘",
 }
 # 这些目录在任何站点都不抓取（5日新增 + 完整目录树均屏蔽）
 EXCLUDED_DIRS = ["全球资源 - Global resources"]
@@ -61,15 +62,14 @@ NO_PW = {
     "wp.iosqh.top": (None, "会员专区为后端目录密码 / 根目录公开"),
     "pan.iosi.vip": (None, "未发现密码门 / 直接访问"),
     "share.nyxz166.com": (None, "未发现密码门 / 直接访问"),
-    "pan.dumpapp.com": (None, "未发现密码门 / 直接访问"),
     "pan.iosku.top": (None, "未发现密码门 / 直接访问"),
     "pan.xyyh.xyz": (None, "未发现密码门 / 直接访问"),
-    "al.chirmyram.com": (None, "公开仓库 / 直接访问"),
     "pan.drophere.info": (None, "未发现密码门 / 直接访问"),
     "pan.v200dd.top": (None, "未发现密码门 / 直接访问"),
     "pan.wxazf.com": (None, "未发现密码门 / 直接访问"),
-    "p.aoo.pub": (None, "未发现密码门 / 直接访问"),
-    "pan.312752.cn": (None, "未发现密码门 / 直接访问"),
+    "pan.puaaa.cn": (None, "未发现密码门 / 直接访问"),
+    "alist.91ios.fun": (None, "OpenList 访客门禁：看广告解锁 / 无密码，每日尝试解锁"),
+    "pan.586226.xyz": (None, "未发现密码门 / 直接访问"),
 }
 
 WINDOW_DAYS = 5
@@ -190,6 +190,92 @@ def pw_56():
     return d.get("password") if isinstance(d, dict) else None
 
 
+def pw_sha0p():
+    """DaPeng网盘：密码验证页 const pageConfig = { correctPassword: "321232" }。"""
+    html, ok = curl("https://wp.sha0p.cn/", "GET", None, {"User-Agent": UA}, 16)
+    src = html or ""
+    if not src:
+        src = urlopen_text("https://wp.sha0p.cn/")
+    m = re.search(r'correctPassword\s*:\s*["\']([^"\']+)["\']', src)
+    if not m:
+        m = re.search(r'const\s+password\s*=\s*["\']([^"\']+)["\']', src)
+    return m.group(1) if m else None
+
+
+# ---------------- 91网盘 OpenList 访客门禁 ----------------
+# 该站 /api/fs/* 返回 401 "visitor password verification required"：
+# 服务端下发 openlist_visitor cookie，门禁走 /api/access/status + 广告订单解锁。
+# 每日抓取时复用同一会话：先读状态，尝试创建 gate_access 广告订单并轮询；
+# 若站点处于 global_unlocked 或广告完成窗口则直接抓取，否则保留旧快照并记录失败。
+import http.cookiejar as _cj
+
+_G91 = None
+_G91_LOCK = threading.Lock()
+
+
+def _g91_opener():
+    global _G91
+    with _G91_LOCK:
+        if _G91 is None:
+            jar = _cj.CookieJar()
+            _G91 = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=_CTX),
+                urllib.request.HTTPCookieProcessor(jar),
+            )
+        return _G91
+
+
+def g91_call(path, method="GET", body=None, timeout=12):
+    op = _g91_opener()
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request("https://alist.91ios.fun" + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json", "User-Agent": UA,
+                                          "Referer": "https://alist.91ios.fun/"})
+    try:
+        with op.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def g91_unlock(max_wait=20):
+    """尝试当日解锁：全局解锁/已验证直接通过；否则发起广告订单并短轮询。"""
+    st = g91_call("/api/access/status")
+    data = (st or {}).get("data") or {}
+    gate = data.get("gate") or {}
+    ad = data.get("ad") or {}
+    if gate.get("enabled") is False:
+        return True, "门禁已关闭"
+    if gate.get("verified") or ad.get("gate_unlocked") or ad.get("global_unlocked") or ad.get("unlocked"):
+        return True, "已解锁"
+    if gate.get("password_enabled"):
+        return False, "已启用密码门禁（当前无可自动获取密码）"
+    r = g91_call("/api/access/ad/create", "POST", {"path": "/", "actions": ["gate_access"]})
+    d = (r or {}).get("data") or {}
+    if d.get("unlocked") or d.get("gate_unlocked"):
+        return True, "广告订单即时解锁"
+    oid = d.get("order_id")
+    if not oid:
+        return False, (r or {}).get("message") or "无法创建广告订单"
+    deadline = time.time() + max_wait
+    poll = max(1, int(d.get("poll_seconds") or 3))
+    while time.time() < deadline:
+        time.sleep(poll)
+        s = g91_call("/api/access/ad/status/" + str(oid))
+        sd = (s or {}).get("data") or {}
+        if sd.get("unlocked") or sd.get("gate_unlocked"):
+            return True, "广告验证完成"
+    st = g91_call("/api/access/status")
+    d2 = ((st or {}).get("data") or {}).get("ad") or {}
+    if d2.get("gate_unlocked") or d2.get("global_unlocked"):
+        return True, "轮询后解锁"
+    return False, "需微信广告验证（每日最多5次），本次未解锁"
+
+
+def g91_json(path, body):
+    return g91_call(path, "POST", body, timeout=10)
+
+
 def fetch_one_password(site):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if site in FIXED_PW:
@@ -206,6 +292,8 @@ def fetch_one_password(site):
             val, note = pw_lewsky(), "前端硬编码 / 站方不定时更新"
         elif site == "alist.5-6.vip":
             val, note = pw_56(), "密码接口 / 每日轮换"
+        elif site == "wp.sha0p.cn":
+            val, note = pw_sha0p(), "前端 pageConfig.correctPassword / 站方更新"
     except Exception as e:
         note = f"抓取异常: {type(e).__name__}"
     if val is None:
@@ -227,6 +315,9 @@ def fetch_all_passwords():
 # ---------------- 目录/文件抓取 ----------------
 def api_list(site, path, timeout=8, retries=1):
     """列目录。短超时 + 单次重试，避免慢站点拖垮整轮抓取（全库 3 万目录）。"""
+    if site == "alist.91ios.fun":
+        return g91_json("/api/fs/list", {"path": path, "password": "", "page": 1,
+                                         "per_page": 0, "refresh": False})
     body = {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": False}
     url = f"https://{site}/api/fs/list"
     headers = {"Content-Type": "application/json", "User-Agent": UA}
@@ -240,6 +331,9 @@ def api_list(site, path, timeout=8, retries=1):
 
 def api_raw_url(site, path, password="", timeout=14):
     """实时获取下载直链（签名 15 分钟有效）。"""
+    if site == "alist.91ios.fun":
+        j = g91_json("/api/fs/get", {"path": path, "password": password})
+        return ((j or {}).get("data") or {}).get("raw_url") if (j or {}).get("code") == 200 else None
     body = {"path": path, "password": password}
     j = curl_json(f"https://{site}/api/fs/get", "POST", body,
                   {"Content-Type": "application/json", "User-Agent": UA}, timeout)
@@ -264,6 +358,10 @@ def crawl_site_full(site, since="", max_dirs=2500, depth_cap=6, workers=10):
     需要密码的目录（code!=200 / data.password）跳过，记入 errs。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     since = since or STATE.get("since") or since_date()
+    if site == "alist.91ios.fun":
+        ok, note = g91_unlock()
+        if not ok:
+            return [], [], 0, ["91门禁:" + note], 0
     seen, nodes, recent, errs = set(), {}, [], []
     frontier = [("/", 0)]
     lock = threading.Lock()

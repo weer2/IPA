@@ -76,11 +76,18 @@ body{padding-bottom:env(safe-area-inset-bottom)}
   font-size:15px;color:var(--ink);box-shadow:var(--shadow);outline:none}
 .search input::placeholder{color:#aab3c2}
 .search .ic{position:absolute;left:13px;top:50%;transform:translateY(-50%);color:#9aa5b6;font-size:16px}
-.search .clr{position:absolute;right:9px;top:50%;transform:translateY(-50%);width:26px;height:26px;border:none;
-  border-radius:50%;background:#e7ecf4;color:#5c6a7d;font-size:17px;line-height:26px;text-align:center;
-  cursor:pointer;display:none;padding:0}
-.search .clr.show{display:block}
-.search .clr:active{transform:translateY(-50%) scale(.9)}
+/* 悬浮取消搜索：右下角，仅在有搜索词时显示 */
+.float-clear{position:fixed;right:16px;bottom:calc(env(safe-area-inset-bottom) + 22px);z-index:60;
+  border:none;border-radius:99px;background:rgba(28,35,48,.92);color:#fff;padding:11px 16px;
+  font-size:13px;font-weight:650;box-shadow:0 6px 20px rgba(0,0,0,.28);display:none;align-items:center;
+  gap:6px;cursor:pointer;white-space:nowrap}
+.float-clear.show{display:flex}
+.float-clear:active{transform:scale(.95)}
+/* 完整名称 + 完整路径 */
+.nm-full{white-space:normal!important;overflow:visible!important;text-overflow:clip!important;word-break:break-all;line-height:1.35}
+.nm-link{color:var(--ink);text-decoration:none}
+.nm-link:active{color:var(--blue)}
+.ipath{font-size:10.5px;color:#9aa5b6;margin-top:3px;word-break:break-all;line-height:1.35}
 
 .list{padding:0 16px 30px}
 .grp-title{font-size:12px;color:var(--sub);font-weight:600;letter-spacing:1px;margin:14px 6px 10px;text-transform:uppercase}
@@ -114,7 +121,11 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 .info .row1{display:flex;align-items:center;gap:14px}
 .info .badge{width:56px;height:56px;border-radius:16px;display:flex;align-items:center;justify-content:center;
   font-size:28px;color:#fff;box-shadow:inset 0 -8px 18px rgba(0,0,0,.08);flex:0 0 auto}
-.info .tt{font-size:18px;font-weight:700}
+.info .tt{font-size:18px;font-weight:700;display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.tt-pwd{display:inline-block;background:#fff1e0;color:#d2691e;border:1px solid #ffd9a8;border-radius:9px;
+  padding:3px 10px;font-size:14px;font-weight:800;letter-spacing:1px;cursor:pointer;white-space:nowrap;font-variant-numeric:tabular-nums}
+.tt-pwd:active{transform:scale(.95)}
+.tt-pwd.none{background:#f0f3f8;color:#9aa5b6;border-color:#e2e8f0;font-size:12px;font-weight:600;cursor:default;letter-spacing:0}
 .info .dd{font-size:12px;color:var(--sub);margin-top:3px;word-break:break-all}
 .info .dd a{color:var(--blue);text-decoration:none}
 .pwd-box{background:linear-gradient(135deg,#fff8f0,#fff2e2);border:1px solid #ffe0b8;border-radius:14px;
@@ -218,9 +229,10 @@ body{padding-bottom:env(safe-area-inset-bottom)}
     </div>
   </div>
   <div class="report" id="report"></div>
-  <div class="search"><span class="ic">🔍</span><input id="searchIn" placeholder="搜索全部网盘文件 / App 名称"><button class="clr" id="searchClear" title="清除搜索">×</button></div>
+  <div class="search"><span class="ic">🔍</span><input id="searchIn" placeholder="搜索全部网盘文件 / App 名称"></div>
   <div class="list" id="list"></div>
 </div>
+<button class="float-clear" id="floatClear" onclick="clearSearch()">✕ 取消搜索</button>
 
 <div class="overlay" id="overlay">
   <div class="dt-hd"><button class="back" id="backBtn">‹</button><div class="t" id="dtTitle"></div></div>
@@ -280,6 +292,14 @@ function copyText(txt,label){function ok(){toast("已复制"+(label?(" "+label):
     try{document.execCommand("copy");ok()}catch(e){toast("复制失败，请长按选择")}document.body.removeChild(ta)}
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(ok).catch(fb)}else fb()}
 function openUrl(u){var w=window.open(u,"_blank");if(!w)location.href=u}
+/* 原网盘文件网址：AList /d/<path>，密码随 site 附带以便直接打开 */
+function openFileUrl(site,path,name){
+  var s=(state.data.sites||[]).filter(function(x){return x.site===site})[0]||{};
+  var p=String(path||"");if(p.charAt(0)!=="/")p="/"+p;
+  var url="https://"+site+"/d"+encodeURI(p);
+  if(s.password)url+="?password="+encodeURIComponent(s.password);
+  openUrl(url);
+}
 
 function hasNative(){return !!(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.ipaBridge)}
 function callNative(payload){try{window.webkit.messageHandlers.ipaBridge.postMessage(payload);return true}catch(e){return false}}
@@ -454,8 +474,9 @@ function renderList(){
     show.forEach(function(h){
       var dl=dateLabel(h.date);
       html+='<div class="item"><div class="fi">📦</div><div class="ib">'+
-        '<div class="inm">'+esc(h.name)+'</div><div class="imeta">'+
-        '<span class="src">'+esc(h.siteName)+'</span><span class="date">'+dl.text+'</span>'+
+        '<div class="inm nm-full"><a href="javascript:void(0)" class="nm-link" title="打开原网盘文件" onclick="openFileUrl(\''+jsStr(h.site)+'\',\''+jsStr(h.path)+'\')">'+esc(h.name)+' ↗</a></div>'+
+        '<div class="ipath">📁 '+esc(h.siteName)+' · '+esc(h.path)+'</div>'+
+        '<div class="imeta"><span class="date">'+dl.text+'</span>'+
         (h.date&&since&&h.date>=since?'<span class="isnew">新</span>':'')+
         (h.size?'<span>'+fmtSize(h.size)+'</span>':'')+'</div></div>'+
         '<button class="dl-btn" onclick="event.stopPropagation();requestDownload(\''+jsStr(h.site)+'\',\''+jsStr(h.path)+'\',\''+jsStr(h.name)+'\')">下载</button></div>';
@@ -487,12 +508,13 @@ function openDetail(site){
 }
 function renderDetail(){
   var s=state.site;if(!s)return;var m=meta(s.site);var label=state.data.period_label||"最近5日新增";
+  // 密码内联显示在网盘名称后，点击=复制+跳转原网盘
+  var pwdTag=s.password
+    ? '<span class="tt-pwd" id="pwdVal" onclick="pwdCopyAndOpen()" title="点击复制密码并打开网盘">🔐 '+esc(s.password)+'</span>'
+    : '<span class="tt-pwd none">🔓 无密码</span>';
   var pwdBlock=s.password
-    ? '<div class="pwd-box"><div><div class="lb">访问密码 · 点击复制</div><div class="val" id="pwdVal">'+esc(s.password)+'</div></div>'+
-      '<button class="copy" onclick="copyCurrentPassword()">复制</button></div>'+
-      '<div class="pwd-note">'+esc(s.password_note||"")+'</div>'
-    : '<div class="pwd-box"><div><div class="lb">访问密码</div><div class="none">该站无前端密码门 / 直接访问</div></div></div>'+
-      '<div class="pwd-note">'+esc(s.password_note||"")+'</div>';
+    ? '<div class="pwd-note" style="margin-top:2px">'+esc(s.password_note||"")+' · 点击名称后的密码即可复制并打开官网</div>'
+    : '<div class="pwd-note" style="margin-top:2px">'+esc(s.password_note||"")+'</div>';
   document.getElementById("dtTitle").textContent=s.name;
 
   // 快速跳转：新增 / 目录 / 各顶级文件夹
@@ -505,7 +527,7 @@ function renderDetail(){
 
   document.getElementById("dtBody").innerHTML=
     '<div class="info"><div class="row1"><div class="badge" style="background:'+m.g+'">'+m.emoji+'</div>'+
-      '<div><div class="tt">'+esc(s.name)+'</div><div class="dd"><a href="javascript:void(0)" onclick="openUrl(\''+jsStr(s.homepage)+'\')">'+esc(s.homepage)+' ↗</a></div></div></div>'+
+      '<div><div class="tt">'+esc(s.name)+pwdTag+'</div><div class="dd"><a href="javascript:void(0)" onclick="openUrl(\''+jsStr(s.homepage)+'\')">'+esc(s.homepage)+' ↗</a></div></div></div>'+
       pwdBlock+'</div>'+jump+
     '<div class="stat" id="secNew"><span class="n">'+s.count+'</span><span class="l">款 '+label+'软件 ↓ 按日期最新排序</span></div>'+
     '<div id="items"></div><div class="more" id="more"></div>'+
@@ -518,7 +540,10 @@ function renderErrors(s){
   return '<div class="report-detail" style="border-radius:12px">⚠ 抓取提示：'+s.errors.length+' 个目录不可读（需密码或不可达），已跳过。<br>'+
     '<span style="font-size:10.5px">'+esc(s.errors.slice(0,4).join("；"))+'</span></div>';
 }
-function copyCurrentPassword(){var s=state.site;if(s&&s.password)copyText(s.password,"密码")}
+function pwdCopyAndOpen(){var s=state.site;if(!s)return;
+  if(s.password)copyText(s.password,"密码");
+  if(s.homepage)openUrl(s.homepage);
+}
 function goAnchor(id){var el=document.getElementById(id);if(el)el.scrollIntoView({behavior:"smooth",block:"start"})}
 function renderItems(){
   var s=state.site;var items=(s.items||[]).slice(0,state.visible);var html="";
@@ -545,9 +570,10 @@ function renderTree(){
     if(n.t==='f'){
       if(isNew(n))return ''; // 新增 app 已在上方列出，不重复
       var dl=dateLabel(n.d);
-      return '<div class="tnode"><div class="trow" style="cursor:default">'+
+      return '<div class="tnode"><div class="trow" style="cursor:default;align-items:flex-start">'+
         '<span class="ar" style="visibility:hidden">›</span>'+'<span class="ico">📄</span>'+
-        '<span class="tn">'+esc(n.n)+'</span><span class="date" style="font-size:10.5px;flex:0 0 auto">'+dl.text+'</span>'+
+        '<span class="tn nm-full"><a href="javascript:void(0)" class="nm-link" title="打开原网盘文件" onclick="openFileUrl(\''+jsStr(s.site)+'\',\''+jsStr(n.p)+'\')">'+esc(n.n)+' ↗</a></span>'+
+        '<span class="date" style="font-size:10.5px;flex:0 0 auto">'+dl.text+'</span>'+
         '<button class="dl-btn small" onclick="requestDownload(\''+jsStr(s.site)+'\',\''+jsStr(n.p)+'\',\''+jsStr(n.n)+'\')">↓</button>'+
         '</div></div>';
     }
@@ -577,15 +603,14 @@ function saveProxy(){var v=document.getElementById("proxyIn").value.trim().repla
 function clearSearch(){
   state.q="";state.searchVisible=100;
   var el=document.getElementById("searchIn");if(el)el.value="";
-  var cl=document.getElementById("searchClear");if(cl)cl.classList.remove("show");
+  var cl=document.getElementById("floatClear");if(cl)cl.classList.remove("show");
   renderList();
 }
 document.getElementById("searchIn").addEventListener("input",function(e){
   state.q=e.target.value;state.searchVisible=100;
-  var cl=document.getElementById("searchClear");if(cl)cl.classList.toggle("show",!!state.q);
+  var cl=document.getElementById("floatClear");if(cl)cl.classList.toggle("show",!!state.q);
   renderList();
 });
-document.getElementById("searchClear").addEventListener("click",clearSearch);
 document.getElementById("backBtn").addEventListener("click",closeDetail);
 document.getElementById("setBtn").addEventListener("click",openSheet);
 document.getElementById("proxySave").addEventListener("click",saveProxy);

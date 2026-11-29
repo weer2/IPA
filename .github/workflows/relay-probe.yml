@@ -57,6 +57,43 @@ jobs:
           except Exception as e:
               out['91'] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:300]}
 
+          # 用 Runner 出口解析微信小程序短链（本机出口被微信拦截）
+          try:
+              import urllib.parse
+              cj2 = http.cookiejar.CookieJar()
+              op2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj2))
+              def call2(path, data=None):
+                  req = urllib.request.Request('https://alist.91ios.fun' + path,
+                        data=json.dumps(data).encode() if data is not None else None,
+                        headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+                  return json.loads(op2.open(req, timeout=20).read().decode('utf-8', 'replace'))
+              call2('/api/access/status')
+              o = call2('/api/access/ad/create', {'path': '/', 'actions': ['gate_access']})
+              link = (o.get('data') or {}).get('link', '')
+              q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+              wxlink = urllib.parse.unquote(q.get('wxLink', [''])[0])
+              token = wxlink.split('t=')[-1]
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def __init__(self): self.chain = []
+                  def redirect_request(self, req, fp, code, msg, headers, newurl):
+                      self.chain.append(newurl)
+                      return super().redirect_request(req, fp, code, msg, headers, newurl)
+              nd = NoRedirect()
+              opener = urllib.request.build_opener(nd)
+              req = urllib.request.Request('https://wxaurl.cn/' + token,
+                    headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+                             'AppleWebKit/605.1.15 MicroMessenger/8.0.50 NetType/WIFI'})
+              try:
+                  r = opener.open(req, timeout=20)
+                  final = r.geturl(); body = r.read(600).decode('utf-8', 'replace')[:300]
+              except urllib.error.HTTPError as e:
+                  final = e.geturl(); body = e.read(300).decode('utf-8', 'replace')[:200]
+              out['wx'] = {'token': token, 'order': q.get('order', [''])[0],
+                           'launch': q.get('launch', [''])[0], 'chain': nd.chain,
+                           'final': final, 'body': body}
+          except Exception as e:
+              out['wx'] = {'error': type(e).__name__ + ': ' + str(e)[:300]}
+
           with open('relay_probe.json', 'w', encoding='utf-8') as fp:
               json.dump(out, fp, ensure_ascii=False, separators=(',', ':'))
           print('sha0p ok:', out['sha0p'].get('ok'),

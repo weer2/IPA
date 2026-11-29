@@ -7,10 +7,15 @@ import UIKit
 /// 有更新则后台自动下载完整 data.json 到本地文件，分片注入 WebView 后实时刷新界面。
 /// 下载：点击时实时请求 /api/fs/get 拿 raw_url，用原生 URLSession 下载到本地后
 /// 通过系统分享面板交给「文件」App —— 不经过 Safari，规避下载域名的安全警告。
-class NativeBridge: NSObject, WKScriptMessageHandler {
+class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate {
 
     weak var webView: WKWebView?
     weak var controller: UIViewController?
+
+    /// 下载进度回调节流（仅 taskDescription == "appfile" 的下载任务上报）
+    private final class ProgressBox: @unchecked Sendable { var value: Int = -1 }
+    private let lastDlPct = ProgressBox()
+    private var lastMovedName: String?
 
     private let cacheTimeKey = "ipa_cached_at"
     private let cloudAtKey = "ipa_cloud_at"
@@ -51,6 +56,14 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         cfg.timeoutIntervalForResource = 3600
         cfg.urlCache = nil
         return URLSession(configuration: cfg)
+    }()
+    /// 仅用于 App 文件下载：带 delegate 才能拿到真实进度
+    private lazy var fileSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 3600
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }()
 
     // MARK: - JS 消息入口
@@ -373,9 +386,6 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    /// 下载进度节流状态（跨线程安全）
-    private final class ProgressBox: @unchecked Sendable { var value: Int = -1 }
-
     // MARK: - 下载（实时直链 + 原生下载 + 进度回调 + 详细报错 + 系统分享）
     private func downloadFile(site: String, path: String, name: String) {
         callJS("window.onDownloadStart", name)
@@ -401,17 +411,10 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
                 self.callJS("window.onDownloadError", "下载链接无效或需要密码")
                 return
             }
-            let lastPct = ProgressBox()
-            let task = self.downloadSession.downloadTask(with: url,
-                    progress: { [weak self] progress in
-                        let f = progress.fractionCompleted
-                        guard f.isFinite else { return }
-                        let pct = Int((f * 100).rounded())
-                        guard pct != lastPct.value, pct % 2 == 0 || pct == 100 else { return }
-                        lastPct.value = pct
-                        self?.callJS("window.onDownloadProgress", "\(pct)")
-                    },
-                    completionHandler: { [weak self] tmp, resp, err in
+            let safeName = (name as NSString).lastPathComponent
+            self.lastMovedName = nil
+            self.lastDlPct.value = -1
+            let task = self.fileSession.downloadTask(with: url) { [weak self] tmp, resp, err in
                 guard let self = self else { return }
                 if let err = err {
                     self.callJS("window.onDownloadError", err.localizedDescription)
@@ -442,24 +445,21 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
                     self.callJS("window.onDownloadError", "下载内容为空，链接可能已失效")
                     return
                 }
-                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                let safeName = (name as NSString).lastPathComponent
-                let dest = docs.appendingPathComponent(safeName)
-                try? FileManager.default.removeItem(at: dest)
-                do {
-                    try FileManager.default.moveItem(at: tmp, to: dest)
-                } catch {
-                    self.callJS("window.onDownloadError", error.localizedDescription)
+                guard let moved = self.lastMovedName else {
+                    self.callJS("window.onDownloadError", "文件保存失败")
                     return
                 }
                 self.callJS("window.onDownloadProgress", "100")
-                self.callJS("window.onDownloadDone", safeName)
+                self.callJS("window.onDownloadDone", moved)
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let dest = docs.appendingPathComponent(moved)
                 DispatchQueue.main.async {
                     let avc = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
                     avc.popoverPresentationController?.sourceView = self.webView
                     self.controller?.present(avc, animated: true, completion: nil)
                 }
-            })
+            }
+            task.taskDescription = "appfile|\(safeName)"
             task.resume()
         }
         }
@@ -470,6 +470,34 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
             }
         } else {
             getRaw()
+        }
+    }
+
+    // MARK: - URLSessionDownloadDelegate：真实下载进度 + 文件落盘
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard let desc = downloadTask.taskDescription, desc.hasPrefix("appfile|"),
+              totalBytesExpectedToWrite > 0 else { return }
+        let pct = Int(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) * 100)
+        guard pct != lastDlPct.value, pct % 2 == 0 || pct == 100 else { return }
+        lastDlPct.value = pct
+        callJS("window.onDownloadProgress", "\(pct)")
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard let desc = downloadTask.taskDescription, desc.hasPrefix("appfile|"),
+              let http = downloadTask.response as? HTTPURLResponse, http.statusCode < 400 else { return }
+        let safeName = String(desc.dropFirst("appfile|".count))
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dest = docs.appendingPathComponent(safeName)
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            lastMovedName = safeName
+        } catch {
+            lastMovedName = nil
         }
     }
 

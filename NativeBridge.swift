@@ -78,6 +78,24 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
+    // MARK: - 91 网盘已登录会话（token / cookie 自动随请求下发）
+    private func gate91Headers(for url: String) -> [String: String] {
+        guard url.contains("alist.91ios.fun") else { return [:] }
+        var token = defaults.string(forKey: "gate91_token") ?? ""
+        var cookie = defaults.string(forKey: "gate91_cookie") ?? ""
+        if token.isEmpty || cookie.isEmpty,
+           let path = Bundle.main.path(forResource: "91_session", ofType: "json"),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if token.isEmpty { token = obj["token"] as? String ?? "" }
+            if cookie.isEmpty { cookie = obj["cookie"] as? String ?? "" }
+        }
+        var h: [String: String] = [:]
+        if !token.isEmpty { h["Authorization"] = "Bearer \(token)" }
+        if !cookie.isEmpty { h["Cookie"] = cookie }
+        return h
+    }
+
     // MARK: - HTTP 基础
     private func request(_ url: String, method: String = "GET",
                          json: [String: Any]? = nil,
@@ -89,6 +107,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         req.httpMethod = method
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         var h = headers ?? [:]
+        for (k, v) in gate91Headers(for: url) { h[k] = v }
         var body: Data? = nil
         if let json = json {
             body = try? JSONSerialization.data(withJSONObject: json)

@@ -3,7 +3,7 @@
 由 .github/workflows/daily-refresh.yml 在每日北京时间 00:05 调用。零第三方依赖。
 密码目录跳过；所有文件按日期倒序；抓取结果（失败清单）写入 report 供首页展示。
 """
-import sys, os, json
+import sys, os, json, hashlib
 from datetime import datetime, timedelta
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -63,8 +63,22 @@ def main():
         "sites": sites, "report": build_report(sites, pwlist),
     }
     out = os.path.join(BASE, "data.json")
+    # 紧凑输出：移动端下载体积从约 10MB 降至约 4MB
+    blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     with open(out, "w", encoding="utf-8") as fp:
-        json.dump(data, fp, ensure_ascii=False, indent=2)
+        fp.write(blob)
+    # 云端对账清单（极小）：App 打开先取此文件判断是否需下载完整 data.json
+    status = {
+        "updated_at": now,
+        "since": since,
+        "period_label": PERIOD_LABEL,
+        "size": len(blob.encode("utf-8")),
+        "sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(),
+        "app_total": data["report"]["app_total"],
+        "file_total": data["report"]["file_total"],
+    }
+    with open(os.path.join(BASE, "cloud_status.json"), "w", encoding="utf-8") as fp:
+        json.dump(status, fp, ensure_ascii=False, separators=(",", ":"))
     print(f"[{now}] wrote {out}: {sum(x['count'] for x in sites)} new apps / "
           f"{sum(x['total_files'] for x in sites)} files since {since}", flush=True)
 

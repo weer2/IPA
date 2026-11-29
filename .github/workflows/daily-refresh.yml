@@ -2,7 +2,8 @@ name: Daily Refresh Data (00:05 CST)
 
 # 每日北京时间 00:05（= UTC 前一日 16:05）刷新各网盘【最近5日新增 App】
 # +【完整目录树】+ 最新密码，写入 data.json。密码目录跳过，文件按日期倒序。
-# 抓取异常写入 report 供 App 首页展示。IPA 打开时秒取此文件（无手动刷新）。
+# 抓取异常写入 report 供 App 首页展示。同步产出 cloud_status.json 供 App 打开时对账。
+# IPA 打开时先取 cloud_status.json 比对，有更新则自动后台下载 data.json。
 on:
   workflow_dispatch:
   schedule:
@@ -26,17 +27,14 @@ jobs:
       - name: Refresh netdisk data
         run: python refresh_data.py
 
-      - name: Refresh sidestore source
-        run: python refresh_sidestore.py
-
       - name: Commit data files
         run: |
           git config user.name "weer2"
           git config user.email "weer2@users.noreply.github.com"
-          git add -f data.json sidestore.json
+          git add -f data.json cloud_status.json
           if git diff --cached --quiet; then
             echo "no changes"
           else
-            git commit -m "chore: daily refresh data + sidestore"
+            git commit -m "chore: daily refresh data + cloud status"
             git push
           fi

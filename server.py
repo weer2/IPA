@@ -10,14 +10,17 @@ IPA资源助手 · 动态抓取代理服务（零第三方依赖）
   GET  /                        -> index.html
   GET  /api/status              -> 状态
   GET  /api/data                -> 完整数据（站点 + 5日新增 + 目录树 + 抓取报告）
+  GET  /api/cloud-status        -> 云端快照元信息（updated_at / 大小 / 校验值）
   GET  /api/password[?site=]    -> 实时密码
   GET  /api/download-url?site=&path= -> 实时下载直链（raw_url，15分钟有效）
   GET  /api/refresh?kind=       -> 内部刷新（UI 不再暴露手动刷新）
   GET  /health
 """
-import os, sys, json, re, time, subprocess, threading, urllib.parse, argparse
+import os, sys, json, re, time, subprocess, threading, urllib.parse, urllib.request, ssl, argparse
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+_CTX = ssl._create_unverified_context()
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE, "data.json")
@@ -40,7 +43,6 @@ NAMES = {
 FIXED_PW = {
     "alist.aifengzhushou.cn": ("9999", "前端硬编码 / 固定"),
     "pan.yeziku.cn": ("79326", "前端硬编码 / 固定"),
-    "ios.lewsky.top": ("9188", "前端硬编码 / 会不定时更新"),
     "pan.iossq.top": ("1017", "前端硬编码 / 固定"),
     "alist.jiejingfan.vip": ("0000", "前端硬编码 / 固定"),
 }
@@ -89,6 +91,18 @@ def curl_json(url, method="GET", body=None, headers=None, timeout=14):
         return None
 
 
+def urlopen_text(url, headers=None, timeout=20):
+    """urllib 回退通道：清烟对 curl/urllib 返回不同版本页面，需双通道取密码。"""
+    h = {"User-Agent": UA}
+    h.update(headers or {})
+    try:
+        req = urllib.request.Request(url, headers=h)
+        with urllib.request.build_opener(urllib.request.HTTPSHandler(context=_CTX)).open(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
 # ---------------- 密码 ----------------
 def pw_gfm():
     cookie = os.path.join(BASE, ".gfm_cookie")
@@ -117,15 +131,31 @@ def pw_from_home(site, pattern):
 
 
 def pw_qlam():
-    html, ok = curl("https://pan.qlam.cc/", "GET", None, {"User-Agent": UA}, 16)
-    if not ok:
-        return None
-    m = re.search(r'const\s+API_URL\s*=\s*["\']([^"\']+)["\']', html or "")
+    pat = r'const\s+API_URL\s*=\s*["\']([^"\']+)["\']'
+    html, _ = curl("https://pan.qlam.cc/", "GET", None, {"User-Agent": UA}, 16)
+    m = re.search(pat, html or "")
+    if not m:
+        m = re.search(pat, urlopen_text("https://pan.qlam.cc/"))
     if not m:
         return None
-    d = curl_json(m.group(1) + "?t=" + str(int(time.time() * 1000)), "GET", None,
-                  {"User-Agent": UA, "Referer": "https://pan.qlam.cc/"}, 16)
+    api = m.group(1)
+    url = api + ("&" if "?" in api else "?") + "t=" + str(int(time.time() * 1000))
+    d = curl_json(url, "GET", None, {"User-Agent": UA, "Referer": "https://pan.qlam.cc/"}, 16)
+    if not isinstance(d, dict) or not d.get("password"):
+        try:
+            d = json.loads(urlopen_text(url, {"Referer": "https://pan.qlam.cc/"}))
+        except Exception:
+            d = None
     return d.get("password") if isinstance(d, dict) else None
+
+
+def pw_lewsky():
+    pat = r'let\s+password\s*=\s*["\']([^"\']+)["\']'
+    html, _ = curl("https://ios.lewsky.top/", "GET", None, {"User-Agent": UA}, 16)
+    m = re.search(pat, html or "")
+    if not m:
+        m = re.search(pat, urlopen_text("https://ios.lewsky.top/"))
+    return m.group(1) if m else None
 
 
 def pw_56():
@@ -152,6 +182,8 @@ def fetch_one_password(site):
             val, note = pw_gfm(), "服务端周期生成 / 约每3天轮换"
         elif site == "pan.qlam.cc":
             val, note = pw_qlam(), "后端接口 / 每日轮换"
+        elif site == "ios.lewsky.top":
+            val, note = pw_lewsky(), "前端硬编码 / 站方不定时更新"
         elif site == "alist.5-6.vip":
             val, note = pw_56(), "密码接口 / 每日轮换"
     except Exception as e:
@@ -173,10 +205,17 @@ def fetch_all_passwords():
 
 
 # ---------------- 目录/文件抓取 ----------------
-def api_list(site, path, timeout=14):
+def api_list(site, path, timeout=8, retries=1):
+    """列目录。短超时 + 单次重试，避免慢站点拖垮整轮抓取（全库 3 万目录）。"""
     body = {"path": path, "password": "", "page": 1, "per_page": 0, "refresh": False}
-    return curl_json(f"https://{site}/api/fs/list", "POST", body,
-                     {"Content-Type": "application/json", "User-Agent": UA}, timeout)
+    url = f"https://{site}/api/fs/list"
+    headers = {"Content-Type": "application/json", "User-Agent": UA}
+    last = None
+    for i in range(retries + 1):
+        last = curl_json(url, "POST", body, headers, timeout)
+        if isinstance(last, dict) and last.get("code") in (200, 403):
+            return last
+    return last
 
 
 def api_raw_url(site, path, password="", timeout=14):
@@ -208,8 +247,13 @@ def crawl_site_full(site, since="", max_dirs=2500, depth_cap=6, workers=10):
     seen, nodes, recent, errs = set(), {}, [], []
     frontier = [("/", 0)]
     lock = threading.Lock()
+    deadline = time.time() + 240  # 单站最多 4 分钟，防止雪崩
+    consec_fail = 0  # 连续失败熔断：整站不可达时快速放弃
 
     while frontier and len(seen) < max_dirs:
+        if time.time() > deadline:
+            errs.append("超时-预算4分钟")
+            break
         batch, frontier = frontier[:workers], frontier[workers:]
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {ex.submit(api_list, site, p): (p, d) for p, d in batch}
@@ -225,7 +269,12 @@ def crawl_site_full(site, since="", max_dirs=2500, depth_cap=6, workers=10):
                     seen.add(p)
                     if not isinstance(j, dict) or j.get("code") != 200:
                         errs.append(f"{p}:{j.get('code') if isinstance(j, dict) else 'err'}")
+                        consec_fail += 1
+                        if consec_fail >= 12:
+                            errs.append("连续失败-熔断")
+                            frontier = []
                         continue
+                    consec_fail = 0
                     data = j.get("data") or {}
                     if data.get("password"):
                         errs.append(f"{p}:需密码-跳过")
@@ -258,6 +307,24 @@ def crawl_site_full(site, since="", max_dirs=2500, depth_cap=6, workers=10):
 
 
 # ---------------- 刷新 ----------------
+def _write_cloud_status(data, blob):
+    import hashlib
+    try:
+        st = {
+            "updated_at": data.get("updated_at"),
+            "since": data.get("since", ""),
+            "period_label": data.get("period_label", PERIOD_LABEL),
+            "size": len(blob.encode("utf-8")),
+            "sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(),
+            "app_total": (data.get("report") or {}).get("app_total", 0),
+            "file_total": (data.get("report") or {}).get("file_total", 0),
+        }
+        with open(os.path.join(BASE, "cloud_status.json"), "w", encoding="utf-8") as fp:
+            json.dump(st, fp, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        pass
+
+
 def _merge_password_map(sites, pwmap):
     for site_obj in sites:
         p = pwmap.get(site_obj["site"], {})
@@ -350,8 +417,10 @@ def do_refresh(kind="all"):
             "since": since, "period_label": PERIOD_LABEL,
             "sites": sites, "report": _build_report(sites, pwlist),
         }
+        blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         with open(DATA_FILE, "w", encoding="utf-8") as fp:
-            json.dump(data, fp, ensure_ascii=False, indent=2)
+            fp.write(blob)
+        _write_cloud_status(data, blob)
         with STATE_LOCK:
             STATE["data"] = data
             STATE["refreshed_at"] = now
@@ -421,12 +490,6 @@ class Handler(BaseHTTPRequestHandler):
             self._file(INDEX_FILE, "text/html; charset=utf-8")
         elif path == "/health":
             self._json({"ok": True, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-        elif path == "/api/sidestore":
-            try:
-                with open(os.path.join(BASE, "sidestore.json"), encoding="utf-8") as fp:
-                    self._json(json.load(fp))
-            except Exception:
-                self._json({"error": "sidestore not available"}, 404)
         elif path == "/api/status":
             with STATE_LOCK:
                 self._json({"refreshed_at": STATE["refreshed_at"], "refreshing": STATE["refreshing"],
@@ -436,6 +499,12 @@ class Handler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 data = STATE["data"]
             self._json(data if data else {"error": "no data yet"}, 200 if data else 503)
+        elif path == "/api/cloud-status":
+            try:
+                with open(os.path.join(BASE, "cloud_status.json"), encoding="utf-8") as fp:
+                    self._json(json.load(fp))
+            except Exception:
+                self._json({"updated_at": (STATE["data"] or {}).get("updated_at") if STATE["data"] else None})
         elif path == "/api/password":
             site = (qs.get("site") or [None])[0]
             try:

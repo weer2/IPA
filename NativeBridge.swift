@@ -3,7 +3,8 @@ import WebKit
 import UIKit
 
 /// 原生桥接：JS 通过 window.webkit.messageHandlers.ipaBridge.postMessage 调用。
-/// 数据全部来自云端 data.json（每日 00:05 由 Actions 刷新），App 打开秒取，无手动刷新。
+/// 数据策略：App 打开先秒显本地快照，同时用极小 cloud_status.json 与服务器对账；
+/// 有更新则后台自动下载完整 data.json 到本地文件，分片注入 WebView 后实时刷新界面。
 /// 下载：点击时实时请求 /api/fs/get 拿 raw_url，用原生 URLSession 下载到本地后
 /// 通过系统分享面板交给「文件」App —— 不经过 Safari，规避下载域名的安全警告。
 class NativeBridge: NSObject, WKScriptMessageHandler {
@@ -11,9 +12,10 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     weak var webView: WKWebView?
     weak var controller: UIViewController?
 
-    private let cacheDataKey = "ipa_cached_data"
     private let cacheTimeKey = "ipa_cached_at"
+    private let cloudAtKey = "ipa_cloud_at"
     private let defaults = UserDefaults.standard
+    private let cloudBase = "https://raw.githubusercontent.com/weer2/IPA/main/"
 
     private let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
     private let sites = [
@@ -24,7 +26,6 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     private let fixedPW: [String: (String?, String)] = [
         "alist.aifengzhushou.cn": ("9999", "前端硬编码 / 固定"),
         "pan.yeziku.cn": ("79326", "前端硬编码 / 固定"),
-        "ios.lewsky.top": ("9188", "前端硬编码 / 会不定时更新"),
         "pan.iossq.top": ("1017", "前端硬编码 / 固定"),
         "alist.jiejingfan.vip": ("0000", "前端硬编码 / 固定"),
         "wp.iosqh.top": (nil, "会员专区为后端目录密码 / 根目录公开"),
@@ -103,60 +104,123 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func callJS(_ fn: String, _ arg: String) {
+        let code = "\(fn)('\(jsLiteral(arg))')"
+        evalJS(code)
+    }
+    private func evalJS(_ code: String) {
         DispatchQueue.main.async { [weak self] in
-            let safe = arg.replacingOccurrences(of: "\\", with: "\\\\")
-                          .replacingOccurrences(of: "'", with: "\\'")
-                          .replacingOccurrences(of: "\n", with: "\\n")
-            self?.webView?.evaluateJavaScript("\(fn)('\(safe)')", completionHandler: nil)
+            self?.webView?.evaluateJavaScript(code, completionHandler: nil)
         }
     }
+    /// 构造安全的 JS 单引号字符串字面量（分片注入 4MB JSON 时必须逐字符转义）
+    private func jsLiteral(_ s: String) -> String {
+        var out = "'"
+        for ch in s {
+            switch ch {
+            case "\\": out += "\\\\"
+            case "'": out += "\\'"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\u{2028}": out += "\\u2028"
+            case "\u{2029}": out += "\\u2029"
+            default: out.append(ch)
+            }
+        }
+        return out + "'"
+    }
 
-    // MARK: - 云端数据
+    // MARK: - 云端对账与自动下载
     private func nowString() -> String {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f.string(from: Date())
     }
-    private func emitCachedData() {
-        guard let s = defaults.string(forKey: cacheDataKey), !s.isEmpty else { return }
-        callJS("window.onNativeData", s)
-        if let t = defaults.object(forKey: cacheTimeKey) as? Date {
-            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            callJS("window.onCacheTime", f.string(from: t))
+    private func dataFileURL() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("ipa_data.json")
+    }
+    /// 分片注入：避免 WKWebView evaluateJavaScript 超长字符串被静默丢弃
+    private func deliverChunks(_ s: String) {
+        let step = 100_000
+        var parts: [String] = []
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let end = s.index(idx, offsetBy: step, limitedBy: s.endIndex) ?? s.endIndex
+            parts.append(String(s[idx..<end]))
+            idx = end
+        }
+        let n = parts.count
+        for (i, part) in parts.enumerated() {
+            evalJS("window.__pushDataChunk(\(jsLiteral(part)),\(i),\(n))")
         }
     }
-    /// App 打开：秒取云端 data.json（每日 00:05 刷新），失败回退本地缓存。
+    private func emitCachedFile() {
+        let f = dataFileURL()
+        guard FileManager.default.fileExists(atPath: f.path),
+              let s = try? String(contentsOf: f, encoding: .utf8), !s.isEmpty else { return }
+        deliverChunks(s)
+        if let t = defaults.object(forKey: cacheTimeKey) as? Date {
+            let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            callJS("window.onCacheTime", fmt.string(from: t))
+        }
+        if let at = defaults.string(forKey: cloudAtKey) {
+            callJS("window.onCloudOK", at)
+        }
+    }
+    /// App 打开：先秒显本地，再取极小清单对账，有更新后台自动下载
     private func fetchCloudData() {
-        let url = "https://raw.githubusercontent.com/weer2/IPA/main/data.json?t=\(Int(Date().timeIntervalSince1970))"
+        emitCachedFile()
+        let ts = Int(Date().timeIntervalSince1970)
+        let url = "\(cloudBase)cloud_status.json?t=\(ts)"
         var req = URLRequest(url: URL(string: url)!)
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         session.dataTask(with: req) { [weak self] data, _, err in
             guard let self = self else { return }
             guard err == nil, let d = data,
                   let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-                  let sites = obj["sites"] as? [[String: Any]], !sites.isEmpty else {
-                self.emitCachedData(); return
+                  let cloudAt = obj["updated_at"] as? String, !cloudAt.isEmpty else {
+                self.callJS("window.onCloudOK", self.defaults.string(forKey: self.cloudAtKey) ?? "")
+                return
             }
-            if let s = String(data: d, encoding: .utf8) {
-                self.defaults.set(s, forKey: self.cacheDataKey)
-                self.defaults.set(Date(), forKey: self.cacheTimeKey)
-                self.callJS("window.onNativeData", s)
+            let cachedAt = self.defaults.string(forKey: self.cloudAtKey) ?? ""
+            let localExists = FileManager.default.fileExists(atPath: self.dataFileURL().path)
+            let need = !localExists || cachedAt != cloudAt
+            var status = obj
+            status["need_update"] = need
+            if let sd = try? JSONSerialization.data(withJSONObject: status),
+               let ss = String(data: sd, encoding: .utf8) {
+                self.callJS("window.onCloudStatus", ss)
             }
-            self.callJS("window.onCloudOK", obj["updated_at"] as? String ?? "")
-            self.fetchCloudSideStore()
+            if need {
+                self.downloadCloudData(cloudAt: cloudAt)
+            } else {
+                self.callJS("window.onCloudOK", cloudAt)
+            }
         }.resume()
     }
-
-    /// 云端侧载源 sidestore.json（每日 00:05 与网盘数据一同刷新）
-    private func fetchCloudSideStore() {
-        let url = "https://raw.githubusercontent.com/weer2/IPA/main/sidestore.json?t=\(Int(Date().timeIntervalSince1970))"
+    private func downloadCloudData(cloudAt: String) {
+        let ts = Int(Date().timeIntervalSince1970)
+        let url = "\(cloudBase)data.json?t=\(ts)"
         var req = URLRequest(url: URL(string: url)!)
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        session.dataTask(with: req) { [weak self] data, _, _ in
-            guard let self = self, let d = data,
-                  let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-                  (obj["apps"] as? [[String: Any]]) != nil else { return }
-            if let s = String(data: d, encoding: .utf8) {
-                self.defaults.set(s, forKey: "ipa_cached_sidestore")
-                self.callJS("window.onSideStore", s)
+        downloadSession.downloadTask(with: req) { [weak self] tmp, resp, err in
+            guard let self = self else { return }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            guard let tmp = tmp, err == nil, code < 400 else {
+                self.callJS("window.onCloudOK", cloudAt)
+                return
+            }
+            let dest = self.dataFileURL()
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                let s = try String(contentsOf: dest, encoding: .utf8)
+                self.deliverChunks(s)
+                self.defaults.set(cloudAt, forKey: self.cloudAtKey)
+                self.defaults.set(Date(), forKey: self.cacheTimeKey)
+                self.callJS("window.onCloudOK", cloudAt)
+            } catch {
+                self.callJS("window.onCloudOK", cloudAt)
             }
         }.resume()
     }
@@ -169,6 +233,10 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         switch site {
         case "gfm.zgios.cn": fetchGFM { [weak self] in self?.emitPassword(site: site, password: $0, note: "服务端周期生成 / 约每3天轮换") }
         case "pan.qlam.cc": fetchQLAM { [weak self] in self?.emitPassword(site: site, password: $0, note: "后端接口 / 每日轮换") }
+        case "ios.lewsky.top":
+            fetchHomePW(site, pattern: "let\\s+password\\s*=\\s*[\"']([^\"']+)[\"']") { [weak self] in
+                self?.emitPassword(site: site, password: $0, note: "前端硬编码 / 站方不定时更新")
+            }
         case "alist.5-6.vip": fetch56 { [weak self] in self?.emitPassword(site: site, password: $0, note: "密码接口 / 每日轮换") }
         default: emitPassword(site: site, password: nil, note: "")
         }
@@ -181,6 +249,12 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
     }
     private func fetchAllPasswords() {
         for site in sites { fetchOnePassword(site: site) }
+    }
+    private func fetchHomePW(_ site: String, pattern: String, completion: @escaping (String?) -> Void) {
+        request("https://\(site)/") { data in
+            guard let d = data, let html = String(data: d, encoding: .utf8) else { completion(nil); return }
+            completion(RegexMatch.first(pattern, in: html))
+        }
     }
     private func fetchGFM(completion: @escaping (String?) -> Void) {
         let base = "https://xinsu.pgbug.com/backend/admin.php"

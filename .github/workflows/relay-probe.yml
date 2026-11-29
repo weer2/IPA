@@ -108,5 +108,6 @@ jobs:
           git add -f relay_probe.json
           if git diff --cached --quiet; then echo "no changes"; else
             git commit -m "chore: relay probe from GitHub egress"
+            git pull --rebase origin main
             git push
           fi

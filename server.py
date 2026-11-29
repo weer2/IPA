@@ -232,12 +232,34 @@ def _g91_opener():
         return _G91
 
 
+def g91_credentials():
+    """读取已登录会话：环境变量优先，其次是仓库里的 91_session.json。"""
+    token = os.environ.get("GATE91_TOKEN") or ""
+    cookie = os.environ.get("GATE91_COOKIE") or ""
+    path = os.path.join(BASE, "91_session.json")
+    if not token or not cookie:
+        try:
+            with open(path, encoding="utf-8") as fp:
+                s = json.load(fp)
+            token = token or s.get("token") or ""
+            cookie = cookie or s.get("cookie") or ""
+        except Exception:
+            pass
+    return token, cookie
+
+
 def g91_call(path, method="GET", body=None, timeout=12):
     op = _g91_opener()
     data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json", "User-Agent": UA,
+               "Referer": "https://alist.91ios.fun/"}
+    token, cookie = g91_credentials()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if cookie:
+        headers["Cookie"] = cookie
     req = urllib.request.Request("https://alist.91ios.fun" + path, data=data, method=method,
-                                 headers={"Content-Type": "application/json", "User-Agent": UA,
-                                          "Referer": "https://alist.91ios.fun/"})
+                                 headers=headers)
     try:
         with op.open(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
@@ -251,6 +273,12 @@ def g91_unlock(max_wait=20):
     data = (st or {}).get("data") or {}
     gate = data.get("gate") or {}
     ad = data.get("ad") or {}
+    token, cookie = g91_credentials()
+    if token or cookie:
+        me = g91_call("/api/me")
+        who = ((me or {}).get("data") or {}).get("username")
+        if who and who != "guest":
+            return True, f"已登录会话解锁（{who}）"
     if gate.get("enabled") is False:
         return True, "门禁已关闭"
     if gate.get("verified") or ad.get("gate_unlocked") or ad.get("global_unlocked") or ad.get("unlocked"):

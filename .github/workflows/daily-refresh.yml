@@ -36,5 +36,6 @@ jobs:
             echo "no changes"
           else
             git commit -m "chore: daily refresh data + cloud status"
+            git pull --rebase origin main
             git push
           fi

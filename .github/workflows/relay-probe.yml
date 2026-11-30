@@ -39,19 +39,33 @@ jobs:
               out['sha0p'] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:300]}
 
           # 用 Runner 出口直接抓首页 HTML，解析真实访问密码（本机出口被拉黑）
-          try:
-              import re as _re
-              req = urllib.request.Request('https://wp.sha0p.cn/',
-                    headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)'})
-              html = urllib.request.urlopen(req, timeout=25).read().decode('utf-8', 'replace')
-              m = _re.search(r'correctPassword\s*:\s*["\']([^"\']+)["\']', html)
-              if not m:
-                  m = _re.search(r'const\s+password\s*=\s*["\']([^"\']+)["\']', html)
-              out['sha0p']['real_password'] = m.group(1) if m else None
-              out['sha0p']['page_status'] = 'ok'
-          except Exception as e:
-              out['sha0p']['real_password'] = None
-              out['sha0p']['page_status'] = type(e).__name__ + ': ' + str(e)[:200]
+          # urllib 在该站偶发 Network unreachable（IPv6/SNI），改用 curl 子进程（与目录抓取一致）
+          import re as _re, subprocess as _sp
+          ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15'
+          pages = []
+          for _url in ['https://wp.sha0p.cn/', 'http://wp.sha0p.cn/', 'https://wp.sha0p.cn/index.html']:
+              try:
+                pr = _sp.run(['curl', '-sL', '--max-time', '25', '-A', ua, _url],
+                             capture_output=True, text=True, timeout=30)
+                if pr.stdout and len(pr.stdout) > 100:
+                    pages.append(pr.stdout)
+              except Exception:
+                pass
+          found = None
+          contexts = []
+          for _html in pages:
+              for _pat in [r'correctPassword\s*:\s*["\']([^"\']+)["\']',
+                           r'const\s+password\s*=\s*["\']([^"\']+)["\']',
+                           r'password\s*[:=]\s*["\'](\d{4,8})["\']']:
+                m = _re.search(_pat, _html)
+                if m:
+                    found = m.group(1); break
+              for mm in _re.finditer(r'.{0,40}(?:correctPassword|password|密码).{0,60}', _html, _re.I):
+                  contexts.append(mm.group(0)[:120])
+              if found: break
+          out['sha0p']['real_password'] = found
+          out['sha0p']['page_status'] = ('pages=%d' % len(pages))
+          out['sha0p']['password_contexts'] = contexts[:12]
 
           try:
               cj = http.cookiejar.CookieJar()

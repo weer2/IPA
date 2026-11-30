@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""云端每日刷新：抓取 11 站【最近5日新增】+【完整目录树】+ 最新密码，写入 data.json。
+"""云端每日刷新：抓取 18 站【最近5日新增】+【完整目录树】+ 最新密码，写入 data.json。
 由 .github/workflows/daily-refresh.yml 在每日北京时间 00:05 调用。零第三方依赖。
 密码目录跳过；所有文件按日期倒序；抓取结果（失败清单）写入 report 供首页展示。
 """
@@ -69,7 +69,7 @@ def main():
     blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     with open(out, "w", encoding="utf-8") as fp:
         fp.write(blob)
-    # 云端对账清单（极小）：App 打开先取此文件判断是否需下载完整 data.json
+    # 云端对账清单（极小）：App 用 manifest/base/delta 增量对账；data.json 仅本地生成中间产物
     status = {
         "updated_at": now,
         "since": since,

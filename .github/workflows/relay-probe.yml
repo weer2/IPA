@@ -1,8 +1,7 @@
 name: Relay Probe (GitHub egress)
 
-# 用 GitHub Actions 出口探测两个目标：
-#  1) wp.sha0p.cn   —— 本机出口 IP 被拉黑，用 Runner 出口抓取完整目录树，写入 relay_sha0p.json
-#  2) alist.91ios.fun —— 检查 Runner 出口的访客门禁状态与文件接口，写入 relay_91_probe.json
+# 唯一用途：本机出口被 wp.sha0p.cn 拉黑时，用 GitHub Runner 出口抓完整目录树，
+# 写成 server.py 可直接读取的 relay_probe.json（顶层 ok/recent/tree）。
 on:
   workflow_dispatch:
   schedule:
@@ -20,101 +19,38 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Probe with GitHub runner egress
+      - name: Probe sha0p with GitHub runner egress
         run: |
           python - <<'PY'
-          import json, urllib.request, urllib.error, http.cookiejar, ssl, sys
+          import json, sys
           from datetime import datetime, timedelta
           sys.path.insert(0, '.')
           import server as srv
-
-          out = {'at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-
+          out = {'at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                 'ok': False, 'recent': [], 'tree': [], 'dirs': 0, 'errors': [], 'total_files': 0}
           try:
               since = (datetime.now() - timedelta(days=5)).strftime('%Y-%m-%d')
               recent, tree, ndirs, errs, total = srv.crawl_site_full('wp.sha0p.cn', since)
-              out['sha0p'] = {'ok': True, 'recent': recent, 'tree': tree,
-                              'dirs': ndirs, 'errors': errs, 'total_files': total}
+              out.update({'ok': True, 'recent': recent, 'tree': tree,
+                          'dirs': ndirs, 'errors': errs[:12], 'total_files': total})
           except Exception as e:
-              out['sha0p'] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:300]}
-
-          # 用 Runner 出口解析真实访问密码：直接复用已修复的 srv.pw_sha0p()
-          # （它用带 -k 的 curl 抓首页，并取 DOMContentLoaded 覆盖后的最终值）
+              out['errors'] = [type(e).__name__ + ': ' + str(e)[:300]]
           try:
-              out['sha0p']['real_password'] = srv.pw_sha0p()
-          except Exception as e:
-              out['sha0p']['real_password'] = None
-              out['sha0p']['page_status'] = type(e).__name__ + ': ' + str(e)[:200]
-
-          try:
-              cj = http.cookiejar.CookieJar()
-              op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-              base = 'https://alist.91ios.fun'
-              def call(path, data=None):
-                  body = json.dumps(data).encode() if data is not None else None
-                  req = urllib.request.Request(base + path, data=body,
-                        headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
-                  r = op.open(req, timeout=25)
-                  return json.loads(r.read(200000).decode('utf-8', 'replace'))
-              st = call('/api/access/status')
-              fs = call('/api/fs/list', {'path': '/', 'password': '', 'page': 1, 'per_page': 5})
-              me = call('/api/me')
-              out['91'] = {'status': st, 'fs': fs, 'me': me,
-                           'cookies': [c.name for c in cj]}
-          except Exception as e:
-              out['91'] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:300]}
-
-          # 用 Runner 出口解析微信小程序短链（本机出口被微信拦截）
-          try:
-              import urllib.parse
-              cj2 = http.cookiejar.CookieJar()
-              op2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj2))
-              def call2(path, data=None):
-                  req = urllib.request.Request('https://alist.91ios.fun' + path,
-                        data=json.dumps(data).encode() if data is not None else None,
-                        headers={'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0'})
-                  return json.loads(op2.open(req, timeout=20).read().decode('utf-8', 'replace'))
-              call2('/api/access/status')
-              o = call2('/api/access/ad/create', {'path': '/', 'actions': ['gate_access']})
-              link = (o.get('data') or {}).get('link', '')
-              q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
-              wxlink = urllib.parse.unquote(q.get('wxLink', [''])[0])
-              token = wxlink.split('t=')[-1]
-              class NoRedirect(urllib.request.HTTPRedirectHandler):
-                  def __init__(self): self.chain = []
-                  def redirect_request(self, req, fp, code, msg, headers, newurl):
-                      self.chain.append(newurl)
-                      return super().redirect_request(req, fp, code, msg, headers, newurl)
-              nd = NoRedirect()
-              opener = urllib.request.build_opener(nd)
-              req = urllib.request.Request('https://wxaurl.cn/' + token,
-                    headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
-                             'AppleWebKit/605.1.15 MicroMessenger/8.0.50 NetType/WIFI'})
-              try:
-                  r = opener.open(req, timeout=20)
-                  final = r.geturl(); body = r.read(600).decode('utf-8', 'replace')[:300]
-              except urllib.error.HTTPError as e:
-                  final = e.geturl(); body = e.read(300).decode('utf-8', 'replace')[:200]
-              out['wx'] = {'token': token, 'order': q.get('order', [''])[0],
-                           'launch': q.get('launch', [''])[0], 'chain': nd.chain,
-                           'final': final, 'body': body}
-          except Exception as e:
-              out['wx'] = {'error': type(e).__name__ + ': ' + str(e)[:300]}
-
+              out['real_password'] = srv.pw_sha0p()
+          except Exception:
+              out['real_password'] = None
           with open('relay_probe.json', 'w', encoding='utf-8') as fp:
               json.dump(out, fp, ensure_ascii=False, separators=(',', ':'))
-          print('sha0p ok:', out['sha0p'].get('ok'),
-                'files:', out['sha0p'].get('total_files'),
-                '91 fs code:', out['91'].get('fs', {}).get('code'))
+          print('sha0p ok:', out['ok'], 'files:', out['total_files'])
           PY
 
-      - name: Commit relay results
+      - name: Commit relay result
         run: |
           git config user.name "weer2"
           git config user.email "weer2@users.noreply.github.com"
           git add -f relay_probe.json
           if git diff --cached --quiet; then echo "no changes"; else
-            git commit -m "chore: relay probe from GitHub egress"
+            git commit -m "chore: sha0p relay snapshot from GitHub egress"
             git pull --rebase origin main
             git push
           fi

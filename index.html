@@ -302,7 +302,7 @@ function meta(s){return META[s]||{emoji:"📁",g:"linear-gradient(135deg,#8aa0c0
 function badgeHtml(m){return m.img?('<img src="'+m.img+'" alt="" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'\'"><span style="display:none">'+m.emoji+'</span>'):m.emoji}
 
 var state = {data:window.APP_DATA, q:"", visible:40, searchVisible:100, site:null,
-  source:"snapshot", proxy:(localStorage.getItem("ipa_proxy")||""), cloudAt:""};
+  source:"snapshot"};
 
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){
   return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
@@ -453,19 +453,9 @@ function requestDownload(site,path,name){
     callNative({action:"download",site:site,path:path,name:name});
     return;
   }
-  var base=apiBase();
-  if(base===null){dlSettle();window.onDownloadError("网页模式需设置代理，或在 App 内下载");return}
-  fetch(base+"/api/download-url?site="+encodeURIComponent(site)+"&path="+encodeURIComponent(path),{cache:"no-store"})
-    .then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json()})
-    .then(function(d){
-      if(d.url){dlSettle();dlPanelShow(name,"已获取链接，正在打开…",100,"ok");
-        dlHideTimer=setTimeout(dlHide,2500);openUrl(d.url)}
-      else window.onDownloadError("直链获取失败，请确认网盘密码后重试");
-    })
-    .catch(function(e){window.onDownloadError("无法连接下载地址："+(e&&e.message||"网络异常"))});
+  dlSettle();
+  window.onDownloadError("当前环境不支持原生下载，请在 App 内点击文件下载");
 }
-function apiBase(){var p=(state.proxy||"").replace(/\/+$/,"");if(p)return p;
-  if(location.protocol==="http:"||location.protocol==="https:")return "";return null}
 
 function applyPasswords(arr){
   if(!Array.isArray(arr))return;var map={};arr.forEach(function(p){map[p.site]=p});
@@ -519,34 +509,16 @@ function renderReport(){
   var tg=document.getElementById("reportToggle"),fd=document.getElementById("reportFold");
   if(tg)tg.addEventListener("click",function(){fd.classList.toggle("open");tg.textContent=fd.classList.contains("open")?"收起 ›":"详情 ›"});
 }
-function fetchData(){
-  var base=apiBase();
-  if(base===null){setStatus("snapshot",state.data.updated_at||"","未连接数据源");return}
-  fetch(base+"/api/data",{cache:"no-store"}).then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json()})
-    .then(function(d){if(d&&d.error)throw new Error(d.error);applyData(d,"live");fetchLivePasswords();fetchCloudStatus();})
-    .catch(function(){setStatus("snapshot",state.data.updated_at||"","代理不可用，使用快照")});
-}
-function fetchCloudStatus(){
-  var base=apiBase();if(base===null)return;
-  fetch(base+"/api/cloud-status",{cache:"no-store"}).then(function(r){return r.json()})
-    .then(function(o){if(o&&o.updated_at)window.onCloudStatus(JSON.stringify(o))}).catch(function(){});
-}
 function fetchLivePasswords(){
-  if(hasNative()){callNative({action:"passwords"});return}
-  var base=apiBase();if(base===null)return;
-  fetch(base+"/api/password",{cache:"no-store"}).then(function(r){return r.json()})
-    .then(function(d){if(d&&Array.isArray(d.passwords))applyPasswords(d.passwords)}).catch(function(){});
+  if(hasNative()){callNative({action:"passwords"})}
 }
 function fetchOnePasswordLive(site){
-  if(hasNative()){callNative({action:"password",site:site});return}
-  var base=apiBase();if(base===null)return;
-  fetch(base+"/api/password?site="+encodeURIComponent(site),{cache:"no-store"}).then(function(r){return r.json()})
-    .then(function(p){applyOnePassword(p)}).catch(function(){});
+  if(hasNative()){callNative({action:"password",site:site})}
 }
 function boot(){
   setStatus("snapshot",state.data.updated_at||"");updateHero();renderReport();buildFileIndex();renderList();
   if(hasNative()){callNative({action:"getData"})}
-  else {fetchData()}
+  else {setStatus("snapshot",state.data.updated_at||"","仅内置快照")}
 }
 
 /* 全库文件索引：5日新增 + 完整目录树全部文件，按 path 去重，仅构建一次 */

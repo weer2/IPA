@@ -3,8 +3,8 @@ import WebKit
 import UIKit
 
 /// 原生桥接：JS 通过 window.webkit.messageHandlers.ipaBridge.postMessage 调用。
-/// 数据策略：App 打开先秒显本地快照，同时用极小 cloud_status.json 与服务器对账；
-/// 有更新则后台自动下载完整 data.json 到本地文件，分片注入 WebView 后实时刷新界面。
+/// 数据策略（增量同步）：打开秒显本地缓存 -> 拉 manifest.json 对账 ->
+/// 仅下载变化的 base.json / delta.json / passwords.json -> 合并为本地完整数据并分片注入 WebView。
 /// 下载：点击时实时请求 /api/fs/get 拿 raw_url，用原生 URLSession 下载到本地后
 /// 通过系统分享面板交给「文件」App —— 不经过 Safari，规避下载域名的安全警告。
 class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate {
@@ -19,7 +19,6 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
     private var pwTimer: Timer?
 
     private let cacheTimeKey = "ipa_cached_at"
-    private let cloudAtKey = "ipa_cloud_at"          // 兼容旧值；新逻辑用 deltaAtKey
     private let baseIdKey = "ipa_base_id"
     private let deltaAtKey = "ipa_delta_at"
     private let pwAtKey = "ipa_pw_at"
@@ -97,24 +96,6 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         }
     }
 
-    // MARK: - 91 网盘已登录会话（token / cookie 自动随请求下发）
-    private func gate91Headers(for url: String) -> [String: String] {
-        guard url.contains("alist.91ios.fun") else { return [:] }
-        var token = defaults.string(forKey: "gate91_token") ?? ""
-        var cookie = defaults.string(forKey: "gate91_cookie") ?? ""
-        if token.isEmpty || cookie.isEmpty,
-           let path = Bundle.main.path(forResource: "91_session", ofType: "json"),
-           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            if token.isEmpty { token = obj["token"] as? String ?? "" }
-            if cookie.isEmpty { cookie = obj["cookie"] as? String ?? "" }
-        }
-        var h: [String: String] = [:]
-        if !token.isEmpty { h["Authorization"] = "Bearer \(token)" }
-        if !cookie.isEmpty { h["Cookie"] = cookie }
-        return h
-    }
-
     // MARK: - HTTP 基础
     private func request(_ url: String, method: String = "GET",
                          json: [String: Any]? = nil,
@@ -126,7 +107,6 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         req.httpMethod = method
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         var h = headers ?? [:]
-        for (k, v) in gate91Headers(for: url) { h[k] = v }
         var body: Data? = nil
         if let json = json {
             body = try? JSONSerialization.data(withJSONObject: json)
@@ -203,8 +183,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
             callJS("window.onCacheTime", fmt.string(from: t))
         }
-        let at = defaults.string(forKey: deltaAtKey)
-            ?? defaults.string(forKey: cloudAtKey) ?? ""
+        let at = defaults.string(forKey: deltaAtKey) ?? ""
         if !at.isEmpty { callJS("window.onCloudOK", at) }
     }
 
@@ -343,7 +322,6 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
                 if baseObj != nil { self.defaults.set(rBase, forKey: self.baseIdKey) }
                 if deltaObj != nil {
                     self.defaults.set(rDelta, forKey: self.deltaAtKey)
-                    self.defaults.set(rDelta, forKey: self.cloudAtKey)
                     self.defaults.set(Date(), forKey: self.cacheTimeKey)
                 }
                 if pwObj != nil { self.defaults.set(rPw, forKey: self.pwAtKey) }
@@ -462,49 +440,6 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         }
     }
 
-    // MARK: - 91网盘访客门禁：状态 → 广告订单 → 轮询，复用 shared cookie
-    private func prepare91Gate(completion: @escaping (Bool) -> Void) {
-        let base = "https://alist.91ios.fun"
-        requestJSON(base + "/api/access/status") { [weak self] obj in
-            guard let self = self, let o = obj, let d = o["data"] as? [String: Any] else {
-                completion(false); return
-            }
-            let gate = d["gate"] as? [String: Any] ?? [:]
-            let ad = d["ad"] as? [String: Any] ?? [:]
-            if gate["enabled"] as? Bool == false || gate["verified"] as? Bool == true ||
-               ad["gate_unlocked"] as? Bool == true || ad["global_unlocked"] as? Bool == true {
-                completion(true); return
-            }
-            if gate["password_enabled"] as? Bool == true { completion(false); return }
-            self.requestJSON(base + "/api/access/ad/create", method: "POST",
-                             json: ["path": "/", "actions": ["gate_access"]]) { r in
-                let rd = (r?["data"] as? [String: Any]) ?? [:]
-                if rd["unlocked"] as? Bool == true || rd["gate_unlocked"] as? Bool == true {
-                    completion(true); return
-                }
-                guard let oid = rd["order_id"] as? String else { completion(false); return }
-                let poll = max(1, (rd["poll_seconds"] as? Int) ?? 3)
-                self.poll91Order(base + "/api/access/ad/status/" + oid, poll: poll, tries: 6) { ok in
-                    completion(ok)
-                }
-            }
-        }
-    }
-    private func poll91Order(_ url: String, poll: Int, tries: Int, completion: @escaping (Bool) -> Void) {
-        if tries <= 0 { completion(false); return }
-        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(poll)) { [weak self] in
-            guard let self = self else { completion(false); return }
-            self.requestJSON(url) { obj in
-                let d = (obj?["data"] as? [String: Any]) ?? [:]
-                if d["unlocked"] as? Bool == true || d["gate_unlocked"] as? Bool == true {
-                    completion(true)
-                } else {
-                    self.poll91Order(url, poll: poll, tries: tries - 1, completion: completion)
-                }
-            }
-        }
-    }
-
     // MARK: - 下载（实时直链 + 原生下载 + 进度回调 + 详细报错 + 系统分享）
     private func downloadFile(site: String, path: String, name: String) {
         callJS("window.onDownloadStart", name)
@@ -582,14 +517,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             task.resume()
         }
         }
-        if site == "alist.91ios.fun" {
-            prepare91Gate { [weak self] ok in
-                if ok { getRaw() }
-                else { self?.callJS("window.onDownloadError", "91网盘需微信广告验证后下载") }
-            }
-        } else {
-            getRaw()
-        }
+        getRaw()
     }
 
     // MARK: - URLSessionDownloadDelegate：真实下载进度 + 文件落盘

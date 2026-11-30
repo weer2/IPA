@@ -251,8 +251,6 @@ body{padding-bottom:env(safe-area-inset-bottom)}
       <span class="st-label" id="stLabel">离线快照</span>
       <span class="st-time" id="stTime"></span>
     </div>
-    <div class="st-row" id="stAppRow">📱 网盘 APP 抓取 <b id="stAppAt">—</b><span class="rtime" id="stAppStat"></span></div>
-    <div class="st-row" id="stPwRow">🔑 密码抓取 <b id="stPwAt">—</b><span class="rtime" id="stPwStat"></span></div>
     <div class="sync-bar" id="syncBar">
       <div class="sync-line"><span id="syncText">正在同步目录数据…</span><span class="sync-pct" id="syncPct">0%</span></div>
       <div class="sync-track"><div class="sync-fill" id="syncFill"></div></div>
@@ -278,7 +276,7 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 </div>
 
 <div class="dl-panel" id="dlPanel">
-  <div class="dl-top"><span class="dl-name" id="dlName"></span><button class="dl-x" onclick="dlHide()">×</button></div>
+  <div class="dl-top"><span class="dl-name" id="dlName"></span><button class="dl-x" onclick="dlCancel()" title="取消下载">×</button></div>
   <div class="dl-track"><div class="dl-fill" id="dlFill"></div></div>
   <div class="dl-foot"><span class="dl-status" id="dlStatus"></span><span class="dl-pct" id="dlPct">0%</span></div>
 </div>
@@ -346,14 +344,6 @@ function setStatus(src,time,extra){
   var m=map[src]||map.snapshot;dot.className="dot "+m[1];
   lab.textContent=m[0]+(extra?(" · "+extra):"");tm.textContent=time||"";
 }
-/* 分别渲染：网盘 APP 抓取时间/统计 与 密码抓取时间/统计 */
-function setFetchLines(appAt,appStat,pwAt,pwStat){
-  var ar=document.getElementById("stAppRow"),pr=document.getElementById("stPwRow");
-  if(ar){document.getElementById("stAppAt").textContent=appAt||"—";
-    document.getElementById("stAppStat").textContent=appStat||"";ar.style.display="flex"}
-  if(pr){document.getElementById("stPwAt").textContent=pwAt||"—";
-    document.getElementById("stPwStat").textContent=pwStat||"";pr.style.display="flex"}
-}
 /* 原生回调 */
 window.onNativeData=function(jsonStr){try{var d=(typeof jsonStr==="string")?JSON.parse(jsonStr):jsonStr;applyData(d,"cloud")}catch(e){}};
 window.onNativePasswords=function(jsonStr){try{applyPasswords(JSON.parse(jsonStr))}catch(e){}};
@@ -368,18 +358,12 @@ window.onCloudStatus=function(jsonStr){
     state.cloudAt=o.updated_at||o.delta_at||"";
     state.passwordAt=o.password_at||"";
     setStatus("cloud",state.cloudAt,o.need_update?"发现更新·后台下载中":"服务端最后更新");
-    var appStat=[o.site_count?(o.site_count+" 源"):"",
-                 o.app_total!=null?(o.app_total+" 款新增"):"",
-                 o.file_total!=null?(o.file_total+" 文件"):""].filter(Boolean).join(" · ");
-    setFetchLines(state.cloudAt,appStat,state.passwordAt,"每 4 小时抓取");
     if(o.need_update)toast("云端数据已更新，正在增量下载…");
   }catch(e){}
 };
 window.onCloudOK=function(t){
   hideSyncBar();
   setStatus("cloud",t||state.cloudAt||"","服务端最后更新");
-  if(!document.getElementById("stAppRow")||document.getElementById("stAppRow").style.display!=="flex")
-    setFetchLines(t||state.cloudAt||"",state.appStat||"",state.passwordAt||"","每 4 小时抓取");
 };
 /* 目录数据(base.json)同步进度：原生上报 JSON {phase,pct,mb,total} */
 function hideSyncBar(){var b=document.getElementById("syncBar");if(b)b.classList.remove("show")}
@@ -413,6 +397,17 @@ window.__pushDataChunk=function(s,i,n){
 var dlHideTimer=null;
 function dlHide(){var p=document.getElementById("dlPanel");if(p)p.classList.remove("show");
   if(dlHideTimer){clearTimeout(dlHideTimer);dlHideTimer=null}}
+/* 用户点击 ×：真正中断原生下载，而非仅关闭面板 */
+function dlCancel(){
+  dlDone=true;dlSettle();  // 锁死面板：忽略原生的迟到回调（含取消触发的错误）
+  if(dlHideTimer){clearTimeout(dlHideTimer);dlHideTimer=null}
+  callNative({action:"cancelDownload"});
+  var nm=document.getElementById("dlName").textContent||"下载文件";
+  dlPanelShow(nm,"已取消下载",0,"");
+  dlHideTimer=setTimeout(dlHide,1800);
+}
+/* 原生确认取消：不改动已由 dlCancel 显示的"已取消"状态 */
+window.onDownloadCancelled=function(){};
 function dlPanelShow(name,status,pct,cls){
   var p=document.getElementById("dlPanel");if(!p)return;
   if(dlHideTimer){clearTimeout(dlHideTimer);dlHideTimer=null}
@@ -673,10 +668,14 @@ function goAnchor(id){var el=document.getElementById(id);if(el)el.scrollIntoView
 function renderItems(){
   var s=state.site;var items=(s.items||[]).slice(0,state.visible);var html="";
   if(!items.length)html='<div class="empty"><span class="e-ic">📭</span>最近5日暂无新增记录<br><span style="font-size:12px">可下方查看完整目录中的历史文件</span></div>';
+  var since=state.data.since||"";
   items.forEach(function(it){var dl=dateLabel(it.date);
-    html+='<div class="item">'+'<div class="fi">📦</div>'+'<div class="ib"><div class="inm">'+esc(it.name)+'</div>'+
+    html+='<div class="item"><div class="fi">📦</div><div class="ib">'+
+      '<div class="inm nm-full">'+esc(it.name)+'</div>'+
+      '<div class="ipath">📁 '+esc(s.name)+' · '+esc(it.path)+'</div>'+
       '<div class="imeta"><span class="date">'+dl.text+'</span>'+(dl.tag?'<span class="today">'+dl.tag+'</span>':'')+
-      '<span class="isnew">新</span>'+(it.size?'<span>'+fmtSize(it.size)+'</span>':'')+'</div></div>'+
+      (it.date&&since&&it.date>=since?'<span class="isnew">新</span>':'')+
+      (it.size?'<span>'+fmtSize(it.size)+'</span>':'')+'</div></div>'+
       '<button class="dl-btn" onclick="event.stopPropagation();requestDownload(\''+jsStr(s.site)+'\',\''+jsStr(it.path)+'\',\''+jsStr(it.name)+'\')">下载</button></div>'});
   document.getElementById("items").innerHTML=html;
   var more=document.getElementById("more");

@@ -19,6 +19,11 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
     /// 纯 delegate 模式下按 taskIdentifier 保存结果，支持并发且不串任务
     private var dlMoved: [Int: String] = [:]
     private var dlError: [Int: String] = [:]
+    /// 取消下载：会话代次 + 锁。每次开始/取消递增，使在途回调失效，避免取消后弹出错误或分享
+    private let dlStateLock = NSLock()
+    private var dlGeneration: Int = 0
+    private var dlTaskGen: [Int: Int] = [:]          // taskIdentifier -> 所属代次
+    private var activeFetchTask: URLSessionTask?     // 取直链的 dataTask（可取消）
     /// base.json 带进度下载（taskDescription == "syncbase|..."）
     private var syncBaseCompletion: (([String: Any]?) -> Void)?
     private var syncBaseObj: [String: Any]?
@@ -95,6 +100,8 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
                 let name = (body["name"] as? String) ?? (path as NSString).lastPathComponent
                 downloadFile(site: site, path: path, name: name)
             }
+        case "cancelDownload":
+            cancelActiveDownloads()
         case "open":
             if let url = body["url"] as? String, let u = URL(string: url) {
                 DispatchQueue.main.async { UIApplication.shared.open(u, options: [:], completionHandler: nil) }
@@ -477,14 +484,37 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
 
     // MARK: - 下载（实时直链 + 原生下载 + 进度回调 + 详细报错 + 系统分享）
     private func downloadFile(site: String, path: String, name: String) {
+        // 每次发起新下载递增代次：旧任务（含在途的取直链请求）即使回调也会被作废，
+        // 保证"取消"后不会弹出陈旧的错误或分享面板。
+        dlStateLock.lock(); dlGeneration += 1; let gen = dlGeneration; dlStateLock.unlock()
+        activeFetchTask = nil
         callJS("window.onDownloadStart", name)
         let body: [String: Any] = ["path": path, "password": ""]
-        let getRaw: () -> Void = { [weak self] in
+        guard let apiURL = URL(string: "https://\(site)/api/fs/get") else {
+            callJS("window.onDownloadError", "下载接口地址无效")
+            return
+        }
+        var req = URLRequest(url: apiURL)
+        req.httpMethod = "POST"
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        // 用带引用的 dataTask，取消时可立即中断取直链阶段
+        let fetch = session.dataTask(with: req) { [weak self] data, resp, err in
             guard let self = self else { return }
-            self.requestJSON("https://\(site)/api/fs/get", method: "POST", json: body,
-                    headers: ["Content-Type": "application/json"]) { [weak self] obj in
-            guard let self = self else { return }
-            guard let obj = obj else {
+            // 已被取消或被新下载取代：静默丢弃
+            self.dlStateLock.lock(); let alive = (gen == self.dlGeneration); self.dlStateLock.unlock()
+            guard alive else { return }
+            if err != nil {
+                self.callJS("window.onDownloadError", "无法连接网盘服务器")
+                return
+            }
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                self.callJS("window.onDownloadError", self.httpError(http.statusCode))
+                return
+            }
+            guard let data = data,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 self.callJS("window.onDownloadError", "无法连接网盘服务器")
                 return
             }
@@ -493,22 +523,56 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
                 self.callJS("window.onDownloadError", "直链获取失败：\(msg)")
                 return
             }
-            guard let data = obj["data"] as? [String: Any],
-                  let raw = data["raw_url"] as? String, !raw.isEmpty,
+            guard let d = obj["data"] as? [String: Any],
+                  let raw = d["raw_url"] as? String, !raw.isEmpty,
                   let url = URL(string: raw),
                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
                 self.callJS("window.onDownloadError", "下载链接无效或需要密码")
                 return
             }
+            // 再次确认未取消（取直链期间用户可能点了 ×）
+            self.dlStateLock.lock(); let stillAlive = (gen == self.dlGeneration); self.dlStateLock.unlock()
+            guard stillAlive else { return }
             let safeName = (name as NSString).lastPathComponent
             self.lastDlPct.value = -1
+            self.lastDlEmitAt = 0
             // 纯 delegate 模式：不能传 completion handler，否则 didFinish/didWriteData 被系统抑制
             let task = self.fileSession.downloadTask(with: url)
             task.taskDescription = "appfile|\(safeName)"
+            self.dlStateLock.lock()
+            self.dlTaskGen[task.taskIdentifier] = gen
+            self.dlStateLock.unlock()
             task.resume()
         }
+        activeFetchTask = fetch
+        fetch.resume()
+    }
+
+    /// 取消所有进行中的下载（取直链 + 文件下载），使在途回调失效并通知前端
+    private func cancelActiveDownloads() {
+        dlStateLock.lock(); dlGeneration += 1; dlStateLock.unlock()
+        activeFetchTask?.cancel()
+        activeFetchTask = nil
+        fileSession.getAllTasks { [weak self] tasks in
+            guard let self = self else { return }
+            for t in tasks {
+                if let desc = t.taskDescription, desc.hasPrefix("appfile|") { t.cancel() }
+            }
+            self.dlStateLock.lock()
+            self.dlTaskGen.removeAll()
+            self.dlMoved.removeAll()
+            self.dlError.removeAll()
+            self.dlStateLock.unlock()
         }
-        getRaw()
+        self.lastDlPct.value = -1
+        callJS("window.onDownloadCancelled", "")
+    }
+
+    /// 判断某下载任务是否仍属于当前有效代次（取消/被取代后为 false）
+    private func isDownloadAlive(_ tid: Int) -> Bool {
+        dlStateLock.lock(); defer { dlStateLock.unlock() }
+        guard let g = dlTaskGen[tid] else { return false }
+        return g == dlGeneration
     }
 
     // MARK: - URLSessionDownloadDelegate：真实下载进度 + 文件落盘（纯 delegate，含 base 同步）
@@ -532,6 +596,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             let obj: [String: Any] = ["pct": pct, "mb": writtenMB, "total": totalMB, "phase": "base"]
             callJS("window.onSyncProgress", Self.jsonArg(obj))
         } else if desc.hasPrefix("appfile|") {
+            guard isDownloadAlive(downloadTask.taskIdentifier) else { return }
             // 按时间节流（每 0.15s 一次），不按百分比奇偶过滤：
             // 大文件百分比跳变慢、未知总长小文件 pct 恒为1 都会被奇偶过滤导致进度条不动。
             let now = Date().timeIntervalSince1970
@@ -561,7 +626,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             }
             return
         }
-        guard desc.hasPrefix("appfile|") else { return }
+        guard desc.hasPrefix("appfile|"), isDownloadAlive(tid) else { return }
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode >= 400 {
             var detail = ""
             if let text = try? String(contentsOf: location, encoding: .utf8) {
@@ -606,20 +671,32 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             return
         }
         guard desc.hasPrefix("appfile|") else { return }
-        if let err = error {
-            callJS("window.onDownloadError", err.localizedDescription)
+        // 用户取消或已被新下载取代：在途回调静默作废，不弹错误、不分享
+        guard isDownloadAlive(tid) else {
             dlMoved.removeValue(forKey: tid); dlError.removeValue(forKey: tid)
+            dlTaskGen.removeValue(forKey: tid)
+            return
+        }
+        if let err = error {
+            // 取消动作本身触发的 NSURLErrorCancelled 不再当作失败上报
+            let cancelled = (err as? URLError)?.code == .cancelled
+            if !cancelled { callJS("window.onDownloadError", err.localizedDescription) }
+            dlMoved.removeValue(forKey: tid); dlError.removeValue(forKey: tid)
+            dlTaskGen.removeValue(forKey: tid)
             return
         }
         if let msg = dlError.removeValue(forKey: tid) {
             callJS("window.onDownloadError", msg)
             dlMoved.removeValue(forKey: tid)
+            dlTaskGen.removeValue(forKey: tid)
             return
         }
         guard let moved = dlMoved.removeValue(forKey: tid) else {
             callJS("window.onDownloadError", "文件保存失败")
+            dlTaskGen.removeValue(forKey: tid)
             return
         }
+        dlTaskGen.removeValue(forKey: tid)
         callJS("window.onDownloadProgress", "100")
         callJS("window.onDownloadDone", moved)
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

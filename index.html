@@ -381,19 +381,23 @@ window.onCloudOK=function(t){
   if(!document.getElementById("stAppRow")||document.getElementById("stAppRow").style.display!=="flex")
     setFetchLines(t||state.cloudAt||"",state.appStat||"",state.passwordAt||"","每 4 小时抓取");
 };
-/* 目录数据(base.json)同步进度：start / pct|MB|base / done */
+/* 目录数据(base.json)同步进度：原生上报 JSON {phase,pct,mb,total} */
 function hideSyncBar(){var b=document.getElementById("syncBar");if(b)b.classList.remove("show")}
+function parseBridgeArg(s){try{return (typeof s==="string")?JSON.parse(s):s}catch(e){return null}}
 window.onSyncProgress=function(s){
   var b=document.getElementById("syncBar");if(!b)return;
-  if(s==="start"){b.classList.add("show");document.getElementById("syncText").textContent="正在同步目录数据…";
+  var o=parseBridgeArg(s)||{};
+  if(o.phase==="done"){hideSyncBar();return}
+  if(o.phase==="start"){b.classList.add("show");document.getElementById("syncText").textContent="正在同步目录数据…";
     document.getElementById("syncPct").textContent="0%";document.getElementById("syncFill").style.width="0%";return}
-  if(s==="done"){hideSyncBar();return}
-  var a=String(s).split("|"),pct=parseFloat(a[0])||0,mb=a[1]||"";
+  var pct=parseFloat(o.pct)||0;
   b.classList.add("show");
   document.getElementById("syncFill").style.width=Math.min(100,pct)+"%";
   document.getElementById("syncPct").textContent=Math.round(pct)+"%";
-  document.getElementById("syncText").textContent="正在同步目录数据"+(mb?(" · "+mb+" MB"):"");
+  document.getElementById("syncText").textContent="正在同步目录数据"+
+    (o.total>0?(" · "+fmtMB(o.mb)+" / "+fmtMB(o.total)):(o.mb>0?(" · "+fmtMB(o.mb)):""));
 };
+function fmtMB(v){v=parseFloat(v)||0;return v>=1024?(v/1024).toFixed(2)+" GB":v.toFixed(1)+" MB"}
 /* 手动刷新按钮完成回调 */
 window.onRefreshDone=function(msg){
   stopSpin("refreshDataBtn");stopSpin("refreshPwBtn");
@@ -428,10 +432,12 @@ window.onDownloadProgress=function(p){
   // 真实进度到达即清除误报的 err（超时可能先于进度触发），恢复下载中状态
   if(panel.classList.contains("err"))panel.classList.remove("err");
   dlPhase="download";dlArmTimeout(120000);  // 下载阶段：大文件两帧间隔可能很长，放宽到 120 秒
-  var n=parseFloat(p)||0;if(n<0)n=0;if(n>100)n=100;
+  var o=parseBridgeArg(p)||{};
+  var n=parseFloat(o.pct);if(isNaN(n))n=parseFloat(p)||0;if(n<0)n=0;if(n>100)n=100;
   document.getElementById("dlFill").style.width=n+"%";
   document.getElementById("dlPct").textContent=Math.round(n)+"%";
-  document.getElementById("dlStatus").textContent="正在下载…"+(n>=99?" 正在整理文件":"");
+  var sizeTip=(o.total>0?(" · "+fmtMB(o.mb)+" / "+fmtMB(o.total)):(o.mb>0?(" · "+fmtMB(o.mb)):""));
+  document.getElementById("dlStatus").textContent="正在下载…"+sizeTip+(n>=99?" 正在整理文件":"");
 };
 window.onDownloadDone=function(name){
   dlDone=true;dlSettle();

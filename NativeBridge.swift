@@ -133,8 +133,13 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
     }
 
     private func callJS(_ fn: String, _ arg: String) {
-        let code = "\(fn)('\(jsLiteral(arg))')"
+        // jsLiteral 已返回带引号的字面量（'...'），外层不可再加引号，
+        // 否则生成 fn(''arg'') 这种非法 JS，evaluateJavaScript 会静默失败。
+        let code = "\(fn)(\(jsLiteral(arg)))"
         evalJS(code)
+        #if DEBUG
+        print("[bridge] \(fn) <- \(arg.prefix(80))")
+        #endif
     }
     private func evalJS(_ code: String) {
         DispatchQueue.main.async { [weak self] in
@@ -156,6 +161,12 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             }
         }
         return out + "'"
+    }
+    /// 把字典序列化成 JSON 字符串，作为 callJS 的参数（前端 JSON.parse 统一解析）
+    private static func jsonArg(_ obj: [String: Any]) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj),
+              let s = String(data: d, encoding: .utf8) else { return "{}" }
+        return s
     }
 
     // MARK: - 云端对账与自动下载
@@ -221,7 +232,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         syncBaseCompletion = completion
         syncBaseObj = nil
         syncBaseLastPct = -1
-        callJS("window.onSyncProgress", "start")
+        callJS("window.onSyncProgress", Self.jsonArg(["phase": "start", "pct": 0, "mb": 0, "total": -1]))
         let task = fileSession.downloadTask(with: req)
         task.taskDescription = "syncbase|base.json"
         task.resume()
@@ -513,19 +524,22 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         } else {
             pct = min(95, Int(totalBytesWritten / (1024 * 1024)) + 1)
         }
+        let writtenMB = Double(totalBytesWritten) / 1024 / 1024
+        let totalMB = totalBytesExpectedToWrite > 0 ? Double(totalBytesExpectedToWrite) / 1024 / 1024 : -1
         if desc.hasPrefix("syncbase|") {
             guard pct != syncBaseLastPct else { return }
             syncBaseLastPct = pct
-            let mb = Double(totalBytesWritten) / 1024 / 1024
-            callJS("window.onSyncProgress", "\(pct)|\(String(format: "%.1f", mb))|base")
+            let obj: [String: Any] = ["pct": pct, "mb": writtenMB, "total": totalMB, "phase": "base"]
+            callJS("window.onSyncProgress", Self.jsonArg(obj))
         } else if desc.hasPrefix("appfile|") {
-            // 按时间节流（每 0.25s 一次），不再按百分比奇偶过滤：
-            // 大文件 2% 间隔可能几十秒导致进度条不动；未知总长且小于 2MB 时 pct 恒为1 会被奇偶过滤掉。
+            // 按时间节流（每 0.15s 一次），不按百分比奇偶过滤：
+            // 大文件百分比跳变慢、未知总长小文件 pct 恒为1 都会被奇偶过滤导致进度条不动。
             let now = Date().timeIntervalSince1970
-            guard pct != lastDlPct.value, now - lastDlEmitAt >= 0.25 || pct >= 95 else { return }
+            guard now - lastDlEmitAt >= 0.15 || pct >= 100 else { return }
             lastDlPct.value = pct
             lastDlEmitAt = now
-            callJS("window.onDownloadProgress", "\(pct)")
+            let obj: [String: Any] = ["pct": pct, "mb": writtenMB, "total": totalMB, "phase": "download"]
+            callJS("window.onDownloadProgress", Self.jsonArg(obj))
         }
     }
 
@@ -587,7 +601,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             syncBaseCompletion = nil
             syncBaseObj = nil
             dlError.removeValue(forKey: tid)
-            callJS("window.onSyncProgress", "done")
+            callJS("window.onSyncProgress", Self.jsonArg(["phase": "done", "pct": 100, "mb": 0, "total": -1]))
             comp?(obj)
             return
         }

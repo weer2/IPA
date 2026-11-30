@@ -59,7 +59,7 @@ jobs:
           BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
         run: |
           echo "team=$TEAM_ID" >> $GITHUB_OUTPUT
-          echo "bundle=${BUNDLE_ID:-com.yourname.iparesource}" >> $GITHUB_OUTPUT
+          echo "bundle=${BUNDLE_ID:-com.leonlee.IPAResource}" >> $GITHUB_OUTPUT
           echo "method=${{ github.event.inputs.method || 'ad-hoc' }}" >> $GITHUB_OUTPUT
 
       - name: Archive

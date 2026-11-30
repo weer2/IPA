@@ -12,8 +12,6 @@ on:
           - ad-hoc
           - development
           - app-store
-  push:
-    branches: [ main, master ]
 
 jobs:
   build:

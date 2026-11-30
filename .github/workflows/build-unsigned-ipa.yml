@@ -6,8 +6,6 @@ name: Build UNSIGNED IPA (for 3rd-party signing)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
 
 jobs:
   build-unsigned:

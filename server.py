@@ -192,8 +192,9 @@ SHA0P_FALLBACK_PW = "321232"
 
 
 def pw_sha0p():
-    """DaPeng网盘：密码验证页 const pageConfig = { correctPassword: "321232" }。
-    本机出口被拉黑时直接用已确认的固定值（GitHub 出口探测每天复核）。"""
+    """DaPeng网盘：首页 pageConfig.correctPassword 会被 DOMContentLoaded 里的
+    `pageConfig.correctPassword = 'XXXXXX'` 覆盖 —— 必须取最后一次赋值才是真实密码。
+    早期只取初始化值导致长期用错的 321232。2026-11-30 实测真实值为 056796。"""
     html, ok = curl("https://wp.sha0p.cn/", "GET", None, {"User-Agent": UA}, 16)
     src = html or ""
     if not src:
@@ -201,10 +202,21 @@ def pw_sha0p():
             src = urlopen_text("https://wp.sha0p.cn/")
         except Exception:
             src = ""
+    # 1) 优先：DOMContentLoaded 中 pageConfig.correctPassword = 'XXXXXX'（最终生效值）
+    assigns = re.findall(r'pageConfig\.correctPassword\s*=\s*["\']([^"\']+)["\']', src)
+    if assigns:
+        return assigns[-1].strip()
+    # 2) 次选：任意 correctPassword = 'XXXXXX' 赋值
+    assigns = re.findall(r'correctPassword\s*=\s*["\']([^"\']+)["\']', src)
+    if assigns:
+        return assigns[-1].strip()
+    # 3) 回退：pageConfig 初始化 correctPassword: "XXXXXX"
     m = re.search(r'correctPassword\s*:\s*["\']([^"\']+)["\']', src)
-    if not m:
-        m = re.search(r'const\s+password\s*=\s*["\']([^"\']+)["\']', src)
-    return m.group(1) if m else SHA0P_FALLBACK_PW
+    if m:
+        return m.group(1).strip()
+    # 4) 再回退：const password = "XXXXXX"
+    m = re.search(r'const\s+password\s*=\s*["\']([^"\']+)["\']', src)
+    return m.group(1).strip() if m else SHA0P_FALLBACK_PW
 
 
 # ---------------- 91网盘 OpenList 访客门禁 ----------------

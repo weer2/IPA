@@ -383,11 +383,21 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
                 self?.emitPassword(site: site, password: $0, note: "前端硬编码 / 站方不定时更新")
             }
         case "alist.5-6.vip": fetch56 { [weak self] in self?.emitPassword(site: site, password: $0, note: "密码接口 / 每日轮换") }
-        case "wp.sha0p.cn":
-            fetchHomePW(site, pattern: "correctPassword\\s*:\\s*[\"']([^\"']+)[\"']") { [weak self] in
-                self?.emitPassword(site: site, password: $0 ?? "321232", note: "前端 pageConfig.correctPassword")
+        case "wp.sha0p.cn": fetchSHA0P { [weak self] in
+                self?.emitPassword(site: site, password: $0 ?? "056796", note: "前端 correctPassword 覆盖值 / 站方更新")
             }
         default: emitPassword(site: site, password: nil, note: "")
+        }
+    }
+    /// DaPeng网盘：pageConfig.correctPassword 会被 DOMContentLoaded 覆盖，须取最后一次赋值
+    private func fetchSHA0P(completion: @escaping (String?) -> Void) {
+        request("https://wp.sha0p.cn/") { data in
+            guard let d = data, let html = String(data: d, encoding: .utf8) else { completion(nil); return }
+            let assigns = RegexMatch.all("pageConfig\\.correctPassword\\s*=\\s*[\"']([^\"']+)[\"']", in: html)
+            if let last = assigns.last { completion(last); return }
+            let anyAssign = RegexMatch.all("correctPassword\\s*=\\s*[\"']([^\"']+)[\"']", in: html)
+            if let last = anyAssign.last { completion(last); return }
+            completion(RegexMatch.first("correctPassword\\s*:\\s*[\"']([^\"']+)[\"']", in: html))
         }
     }
     private func emitPassword(site: String, password: String?, note: String) {
@@ -633,5 +643,15 @@ private struct RegexMatch {
         guard let m = re.firstMatch(in: text, options: [], range: range), m.numberOfRanges > 1 else { return nil }
         let r = m.range(at: 1)
         return r.location == NSNotFound ? nil : ns.substring(with: r)
+    }
+    static func all(_ pattern: String, in text: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        return re.matches(in: text, options: [], range: range).compactMap { m in
+            guard m.numberOfRanges > 1 else { return nil }
+            let r = m.range(at: 1)
+            return r.location == NSNotFound ? nil : ns.substring(with: r)
+        }
     }
 }

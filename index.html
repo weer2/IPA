@@ -424,20 +424,23 @@ window.onDownloadStart=function(name){
 };
 window.onDownloadProgress=function(p){
   var panel=document.getElementById("dlPanel");
-  if(!panel||!panel.classList.contains("show")||panel.classList.contains("err")||panel.classList.contains("ok"))return;
-  dlPhase="download";dlArmTimeout(30000);  // 下载阶段：30 秒无进度才判停滞
+  if(!panel||!panel.classList.contains("show")||panel.classList.contains("ok"))return;
+  // 真实进度到达即清除误报的 err（超时可能先于进度触发），恢复下载中状态
+  if(panel.classList.contains("err"))panel.classList.remove("err");
+  dlPhase="download";dlArmTimeout(120000);  // 下载阶段：大文件两帧间隔可能很长，放宽到 120 秒
   var n=parseFloat(p)||0;if(n<0)n=0;if(n>100)n=100;
   document.getElementById("dlFill").style.width=n+"%";
   document.getElementById("dlPct").textContent=Math.round(n)+"%";
   document.getElementById("dlStatus").textContent="正在下载…"+(n>=99?" 正在整理文件":"");
 };
 window.onDownloadDone=function(name){
-  dlSettle();
+  dlDone=true;dlSettle();
   dlPanelShow(name,"下载完成，请在「文件」App 中查看",100,"ok");
   toast("已保存，请在「文件」App 中查看");
   dlHideTimer=setTimeout(dlHide,4000);
 };
 window.onDownloadError=function(msg){
+  if(dlDone)return;  // 已成功落盘并弹窗后，忽略任何迟到的错误回调
   dlSettle();
   var panel=document.getElementById("dlPanel");
   var nm=panel?document.getElementById("dlName").textContent:"下载文件";
@@ -448,24 +451,25 @@ window.onDownloadError=function(msg){
 
 /* 下载：点击即显示面板 → 实时取 raw_url → 原生下载/进度/错误统一走面板。
    超时语义分三阶段：connect(10s 无任何原生回调=连不上)、fetch(30s 取直链)、download(30s 无进度=停滞) */
-var dlTimeout=null, dlPhase="connect";
+var dlTimeout=null, dlPhase="connect", dlDone=false;
 function dlArmTimeout(ms){
   if(dlTimeout)clearTimeout(dlTimeout);
   var phase=dlPhase;
   dlTimeout=setTimeout(function(){
+    if(dlDone)return;  // 下载已成功，不再误报
     var p=document.getElementById("dlPanel");
     if(p&&p.classList.contains("show")&&!p.classList.contains("ok")&&!p.classList.contains("err")){
       var msg = phase==="connect"
         ? "无法连接下载地址：10 秒内无任何下载响应，请检查网络或稍后重试"
         : (phase==="fetch" ? "无法连接下载地址：获取直链超时，请稍后重试"
-                           : "下载停滞：30 秒无进度，请检查网络或重试");
+                           : "下载停滞：较长时间无进度，请检查网络或重试");
       dlPanelShow(document.getElementById("dlName").textContent||"下载文件",msg,0,"err");
       dlHideTimer=setTimeout(dlHide,12000);
     }
   },ms);
 }
 function dlStart(name){
-  dlPhase="connect";
+  dlDone=false;dlPhase="connect";
   dlPanelShow(name,"正在准备下载…",0,"");
   dlArmTimeout(10000);  // 10 秒内连 onDownloadStart 都收不到 → 连接失败
 }

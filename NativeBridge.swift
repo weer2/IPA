@@ -15,6 +15,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
     /// 下载进度回调节流（仅 taskDescription 以 appfile| 开头的下载任务上报）
     private final class ProgressBox: @unchecked Sendable { var value: Int = -1 }
     private let lastDlPct = ProgressBox()
+    private var lastDlEmitAt: TimeInterval = 0
     /// 纯 delegate 模式下按 taskIdentifier 保存结果，支持并发且不串任务
     private var dlMoved: [Int: String] = [:]
     private var dlError: [Int: String] = [:]
@@ -518,8 +519,12 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             let mb = Double(totalBytesWritten) / 1024 / 1024
             callJS("window.onSyncProgress", "\(pct)|\(String(format: "%.1f", mb))|base")
         } else if desc.hasPrefix("appfile|") {
-            guard pct != lastDlPct.value, pct % 2 == 0 || pct == 100 || pct >= 95 else { return }
+            // 按时间节流（每 0.25s 一次），不再按百分比奇偶过滤：
+            // 大文件 2% 间隔可能几十秒导致进度条不动；未知总长且小于 2MB 时 pct 恒为1 会被奇偶过滤掉。
+            let now = Date().timeIntervalSince1970
+            guard pct != lastDlPct.value, now - lastDlEmitAt >= 0.25 || pct >= 95 else { return }
             lastDlPct.value = pct
+            lastDlEmitAt = now
             callJS("window.onDownloadProgress", "\(pct)")
         }
     }

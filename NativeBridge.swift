@@ -16,30 +16,32 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
     private final class ProgressBox: @unchecked Sendable { var value: Int = -1 }
     private let lastDlPct = ProgressBox()
     private var lastMovedName: String?
+    private var pwTimer: Timer?
 
     private let cacheTimeKey = "ipa_cached_at"
-    private let cloudAtKey = "ipa_cloud_at"
+    private let cloudAtKey = "ipa_cloud_at"          // 兼容旧值；新逻辑用 deltaAtKey
+    private let baseIdKey = "ipa_base_id"
+    private let deltaAtKey = "ipa_delta_at"
+    private let pwAtKey = "ipa_pw_at"
     private let defaults = UserDefaults.standard
     private let cloudBase = "https://raw.githubusercontent.com/weer2/IPA/main/"
 
     private let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
     private let sites = [
         "gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
-        "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
+        "pan.qlam.cc", "wp.iosqh.top", "pan.iosi.vip",
         "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com",
         "pan.iosku.top", "pan.xyyh.xyz", "pan.drophere.info", "pan.v200dd.top",
-        "pan.wxazf.com", "pan.puaaa.cn", "alist.91ios.fun", "wp.sha0p.cn",
+        "pan.wxazf.com", "pan.puaaa.cn", "wp.sha0p.cn",
         "pan.586226.xyz"
     ]
     private let fixedPW: [String: (String?, String)] = [
         "alist.aifengzhushou.cn": ("9999", "前端硬编码 / 固定"),
         "pan.yeziku.cn": ("79326", "前端硬编码 / 固定"),
-        "pan.iossq.top": ("1017", "前端硬编码 / 固定"),
         "alist.jiejingfan.vip": ("0000", "前端硬编码 / 固定"),
         "wp.iosqh.top": (nil, "会员专区为后端目录密码 / 根目录公开"),
         "pan.iosi.vip": (nil, "未发现密码门 / 直接访问"),
         "share.nyxz166.com": (nil, "未发现密码门 / 直接访问"),
-        "alist.91ios.fun": (nil, "OpenList 访客门禁 / 无密码，需广告验证")
     ]
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -72,7 +74,11 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         guard let body = message.body as? [String: Any], let action = body["action"] as? String else { return }
         switch action {
         case "getData":
-            fetchCloudData()
+            syncAll(force: false)
+        case "refreshData":
+            syncAll(force: true)
+        case "refreshPasswords":
+            syncPasswords(force: true)
         case "passwords":
             fetchAllPasswords()
         case "password":
@@ -197,68 +203,171 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
             callJS("window.onCacheTime", fmt.string(from: t))
         }
-        if let at = defaults.string(forKey: cloudAtKey) {
-            callJS("window.onCloudOK", at)
+        let at = defaults.string(forKey: deltaAtKey)
+            ?? defaults.string(forKey: cloudAtKey) ?? ""
+        if !at.isEmpty { callJS("window.onCloudOK", at) }
+    }
+
+    // MARK: - 增量同步：manifest 清单驱动，只下载变化的文件
+    /// 通用：拉取云端 JSON 文件（manifest / base / delta / passwords）
+    private func fetchCloudJSON(_ name: String, completion: @escaping ([String: Any]?) -> Void) {
+        let ts = Int(Date().timeIntervalSince1970)
+        guard let url = URL(string: "\(cloudBase)\(name)?t=\(ts)") else { completion(nil); return }
+        var req = URLRequest(url: url)
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        session.dataTask(with: req) { data, resp, err in
+            guard let d = data, err == nil,
+                  let http = resp as? HTTPURLResponse, http.statusCode < 400,
+                  let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+            else { completion(nil); return }
+            completion(obj)
+        }.resume()
+    }
+
+    /// 启动定时器：每 4 小时后台刷新一次密码（与服务端 4h 工作流双保险）
+    private func startPasswordTimer() {
+        guard pwTimer == nil else { return }
+        pwTimer = Timer.scheduledTimer(withTimeInterval: 4 * 3600, repeats: true) { [weak self] _ in
+            self?.syncPasswords(force: true)
         }
     }
-    /// App 打开：先秒显本地，再取极小清单对账，有更新后台自动下载
-    private func fetchCloudData() {
+
+    /// 把下载到的分片合并进本地完整缓存（base→tree, delta→items/count, pw→密码）
+    private func applyParts(base: [String: Any]?, delta: [String: Any]?, pw: [String: Any]?) {
+        let f = dataFileURL()
+        var full: [String: Any] = [:]
+        if let d = try? Data(contentsOf: f),
+           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            full = obj
+        }
+        var sites = full["sites"] as? [[String: Any]] ?? []
+
+        func indexOf(_ site: String) -> Int? {
+            sites.firstIndex { ($0["site"] as? String) == site }
+        }
+        func ensure(_ site: String) -> Int {
+            if let i = indexOf(site) { return i }
+            sites.append(["site": site])
+            return sites.count - 1
+        }
+        func assign(_ k: String, _ v: Any?, _ i: Int) {
+            if let v = v, !(v is NSNull) { sites[i][k] = v }
+        }
+
+        if let base = base, let arr = base["sites"] as? [[String: Any]] {
+            for b in arr {
+                guard let site = b["site"] as? String else { continue }
+                let idx = ensure(site)
+                for k in ["name", "homepage", "tree", "dirs_scanned"] { assign(k, b[k], idx) }
+            }
+        }
+        if let delta = delta, let arr = delta["sites"] as? [[String: Any]] {
+            for d in arr {
+                guard let site = d["site"] as? String else { continue }
+                let idx = ensure(site)
+                for k in ["count", "items", "errors", "total_files"] { assign(k, d[k], idx) }
+            }
+            for k in ["updated_at", "since", "period_label", "window_days", "report", "password_updated_at"] {
+                if let v = delta[k], !(v is NSNull) { full[k] = v }
+            }
+        }
+        if let pw = pw, let arr = pw["passwords"] as? [[String: Any]] {
+            for p in arr {
+                guard let site = p["site"] as? String else { continue }
+                let idx = ensure(site)
+                assign("password", p["password"], idx)
+                assign("password_note", p["note"], idx)
+            }
+            if let at = pw["password_at"] as? String { full["password_updated_at"] = at }
+        }
+
+        full["sites"] = sites
+        if let data = try? JSONSerialization.data(withJSONObject: full),
+           let str = String(data: data, encoding: .utf8) {
+            try? data.write(to: f)
+            deliverChunks(str)
+        }
+    }
+
+    /// 总同步：秒显缓存 → 拉 manifest → 只下变化的分片 → 合并注入
+    private func syncAll(force: Bool) {
+        startPasswordTimer()
         emitCachedFile()
-        let ts = Int(Date().timeIntervalSince1970)
-        let url = "\(cloudBase)cloud_status.json?t=\(ts)"
-        var req = URLRequest(url: URL(string: url)!)
-        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        session.dataTask(with: req) { [weak self] data, _, err in
+        fetchCloudJSON("manifest.json") { [weak self] mf in
             guard let self = self else { return }
-            guard err == nil, let d = data,
-                  let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-                  let cloudAt = obj["updated_at"] as? String, !cloudAt.isEmpty else {
-                self.callJS("window.onCloudOK", self.defaults.string(forKey: self.cloudAtKey) ?? "")
+            guard let mf = mf else {
+                self.callJS("window.onCloudOK", self.defaults.string(forKey: self.deltaAtKey) ?? "")
                 return
             }
-            let cachedAt = self.defaults.string(forKey: self.cloudAtKey) ?? ""
-            let localExists = FileManager.default.fileExists(atPath: self.dataFileURL().path)
-            let need = !localExists || cachedAt != cloudAt
-            var status = obj
-            status["need_update"] = need
-            if let sd = try? JSONSerialization.data(withJSONObject: status),
+            let rBase = mf["base_id"] as? String ?? ""
+            let rDelta = mf["delta_at"] as? String ?? ""
+            let rPw = mf["password_at"] as? String ?? ""
+            var st = mf
+            st["updated_at"] = rDelta
+            let cachedBase = self.defaults.string(forKey: self.baseIdKey) ?? ""
+            let cachedDelta = self.defaults.string(forKey: self.deltaAtKey) ?? ""
+            let cachedPw = self.defaults.string(forKey: self.pwAtKey) ?? ""
+            let needBase = force || cachedBase.isEmpty || cachedBase != rBase
+            let needDelta = force || cachedDelta.isEmpty || cachedDelta != rDelta
+            let needPw = force || cachedPw.isEmpty || cachedPw != rPw
+            st["need_update"] = needBase || needDelta || needPw
+            if let sd = try? JSONSerialization.data(withJSONObject: st),
                let ss = String(data: sd, encoding: .utf8) {
                 self.callJS("window.onCloudStatus", ss)
             }
-            if need {
-                self.downloadCloudData(cloudAt: cloudAt)
-            } else {
-                self.callJS("window.onCloudOK", cloudAt)
-            }
-        }.resume()
-    }
-    private func downloadCloudData(cloudAt: String) {
-        let ts = Int(Date().timeIntervalSince1970)
-        let url = "\(cloudBase)data.json?t=\(ts)"
-        var req = URLRequest(url: URL(string: url)!)
-        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        downloadSession.downloadTask(with: req) { [weak self] tmp, resp, err in
-            guard let self = self else { return }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
-            guard let tmp = tmp, err == nil, code < 400 else {
-                self.callJS("window.onCloudOK", cloudAt)
+            if !needBase && !needDelta && !needPw {
+                self.callJS("window.onCloudOK", rDelta)
                 return
             }
-            let dest = self.dataFileURL()
-            do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.moveItem(at: tmp, to: dest)
-                let s = try String(contentsOf: dest, encoding: .utf8)
-                self.deliverChunks(s)
-                self.defaults.set(cloudAt, forKey: self.cloudAtKey)
-                self.defaults.set(Date(), forKey: self.cacheTimeKey)
-                self.callJS("window.onCloudOK", cloudAt)
-            } catch {
-                self.callJS("window.onCloudOK", cloudAt)
+            let group = DispatchGroup()
+            var baseObj: [String: Any]?
+            var deltaObj: [String: Any]?
+            var pwObj: [String: Any]?
+            if needBase {
+                group.enter()
+                self.fetchCloudJSON("base.json") { baseObj = $0; group.leave() }
             }
-        }.resume()
+            if needDelta {
+                group.enter()
+                self.fetchCloudJSON("delta.json") { deltaObj = $0; group.leave() }
+            }
+            if needPw {
+                group.enter()
+                self.fetchCloudJSON("passwords.json") { pwObj = $0; group.leave() }
+            }
+            group.notify(queue: .global()) { [weak self] in
+                guard let self = self else { return }
+                if baseObj != nil || deltaObj != nil || pwObj != nil {
+                    self.applyParts(base: baseObj, delta: deltaObj, pw: pwObj)
+                }
+                if baseObj != nil { self.defaults.set(rBase, forKey: self.baseIdKey) }
+                if deltaObj != nil {
+                    self.defaults.set(rDelta, forKey: self.deltaAtKey)
+                    self.defaults.set(rDelta, forKey: self.cloudAtKey)
+                    self.defaults.set(Date(), forKey: self.cacheTimeKey)
+                }
+                if pwObj != nil { self.defaults.set(rPw, forKey: self.pwAtKey) }
+                self.callJS("window.onCloudOK", rDelta)
+            }
+        }
+    }
+
+    /// 手动刷新密码：拉 passwords.json → 合并 → 通知前端刷新角标
+    private func syncPasswords(force: Bool) {
+        fetchCloudJSON("passwords.json") { [weak self] pw in
+            guard let self = self else { return }
+            guard let pw = pw, let arr = pw["passwords"] as? [[String: Any]] else {
+                self.callJS("window.onRefreshDone", "密码刷新失败，请重试")
+                return
+            }
+            self.applyParts(base: nil, delta: nil, pw: pw)
+            if let at = pw["password_at"] as? String { self.defaults.set(at, forKey: self.pwAtKey) }
+            if let sd = try? JSONSerialization.data(withJSONObject: arr),
+               let ss = String(data: sd, encoding: .utf8) {
+                self.callJS("window.onNativePasswords", ss)
+            }
+            self.callJS("window.onRefreshDone", "密码已更新至最新")
+        }
     }
 
     // MARK: - 密码（详情页打开时实时取单站）

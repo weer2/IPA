@@ -24,11 +24,10 @@ try:
     build_report = srv._build_report
 except Exception:
     SITES = ["gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
-             "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
+             "pan.qlam.cc", "wp.iosqh.top", "pan.iosi.vip",
              "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com",
              "pan.iosku.top", "pan.xyyh.xyz", "pan.drophere.info", "pan.v200dd.top",
-             "pan.wxazf.com", "pan.puaaa.cn", "alist.91ios.fun", "wp.sha0p.cn",
-             "pan.586226.xyz"]
+             "pan.wxazf.com", "pan.puaaa.cn", "wp.sha0p.cn", "pan.586226.xyz"]
     NAMES = {s: s for s in SITES}
     NO_PW = {}
     crawl_site_full = lambda *a, **k: ([], [], 0, [], 0)

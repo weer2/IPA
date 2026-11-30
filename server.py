@@ -29,25 +29,25 @@ UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.1
 
 SITES = [
     "gfm.zgios.cn", "alist.aifengzhushou.cn", "pan.yeziku.cn", "ios.lewsky.top",
-    "pan.qlam.cc", "pan.iossq.top", "wp.iosqh.top", "pan.iosi.vip",
+    "pan.qlam.cc", "wp.iosqh.top", "pan.iosi.vip",
     "alist.jiejingfan.vip", "alist.5-6.vip", "share.nyxz166.com",
     # 截图清单（已存在的域名不重复添加）
     "pan.iosku.top", "pan.xyyh.xyz", "pan.drophere.info", "pan.v200dd.top",
     "pan.wxazf.com",
     # 本轮新增
-    "pan.puaaa.cn", "alist.91ios.fun", "wp.sha0p.cn", "pan.586226.xyz",
+    "pan.puaaa.cn", "wp.sha0p.cn", "pan.586226.xyz",
 ]
 NAMES = {
     "gfm.zgios.cn": "宅哥技术网盘", "alist.aifengzhushou.cn": "爱锋助手ios网盘",
     "pan.yeziku.cn": "叶子库网盘", "ios.lewsky.top": "乐玩iOS资源站",
-    "pan.qlam.cc": "清烟资源库", "pan.iossq.top": "IOS神器",
+    "pan.qlam.cc": "清烟资源库",
     "wp.iosqh.top": "情海网盘", "pan.iosi.vip": "平凡网盘",
     "alist.jiejingfan.vip": "晴天网盘", "alist.5-6.vip": "小胡爱折腾工具箱",
     "share.nyxz166.com": "An南拥夏栀",
     "pan.iosku.top": "iOS库", "pan.xyyh.xyz": "知云网盘（xyz网盘）",
     "pan.drophere.info": "兔子网盘", "pan.v200dd.top": "小熊网盘（V200网盘）",
     "pan.wxazf.com": "爱转发网盘",
-    "pan.puaaa.cn": "甜甜网盘", "alist.91ios.fun": "91网盘",
+    "pan.puaaa.cn": "甜甜网盘",
     "wp.sha0p.cn": "DaPeng网盘", "pan.586226.xyz": "知舟网盘",
 }
 # 这些目录在任何站点都不抓取（5日新增 + 完整目录树均屏蔽）
@@ -55,7 +55,6 @@ EXCLUDED_DIRS = ["全球资源 - Global resources"]
 FIXED_PW = {
     "alist.aifengzhushou.cn": ("9999", "前端硬编码 / 固定"),
     "pan.yeziku.cn": ("79326", "前端硬编码 / 固定"),
-    "pan.iossq.top": ("1017", "前端硬编码 / 固定"),
     "alist.jiejingfan.vip": ("0000", "前端硬编码 / 固定"),
 }
 NO_PW = {
@@ -68,7 +67,6 @@ NO_PW = {
     "pan.v200dd.top": (None, "未发现密码门 / 直接访问"),
     "pan.wxazf.com": (None, "未发现密码门 / 直接访问"),
     "pan.puaaa.cn": (None, "未发现密码门 / 直接访问"),
-    "alist.91ios.fun": (None, "OpenList 访客门禁：看广告解锁 / 无密码，每日尝试解锁"),
     "pan.586226.xyz": (None, "未发现密码门 / 直接访问"),
 }
 

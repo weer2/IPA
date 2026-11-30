@@ -27,15 +27,18 @@ jobs:
       - name: Refresh netdisk data
         run: python refresh_data.py
 
+      - name: Split into base / delta / manifest (incremental delivery)
+        run: python split_data.py
+
       - name: Commit data files
         run: |
           git config user.name "weer2"
           git config user.email "weer2@users.noreply.github.com"
-          git add -f data.json cloud_status.json
+          git add -f data.json cloud_status.json base.json delta.json manifest.json
           if git diff --cached --quiet; then
             echo "no changes"
           else
-            git commit -m "chore: daily refresh data + cloud status"
+            git commit -m "chore: daily refresh data + incremental files"
             git pull --rebase origin main
             git push
           fi

@@ -596,10 +596,17 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        guard let desc = downloadTask.taskDescription, desc.hasPrefix("appfile|"),
-              totalBytesExpectedToWrite > 0 else { return }
-        let pct = Int(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) * 100)
-        guard pct != lastDlPct.value, pct % 2 == 0 || pct == 100 else { return }
+        guard let desc = downloadTask.taskDescription, desc.hasPrefix("appfile|") else { return }
+        // Content-Length 未知（totalBytesExpectedToWrite <= 0，CDN 常见）时用已下载字节估算进度，
+        // 保证进度回调持续触发，否则前端会误判“无响应/停滞”。
+        let pct: Int
+        if totalBytesExpectedToWrite > 0 {
+            pct = Int(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) * 100)
+        } else {
+            // 未知总长：每 1MB 递增 1%，上限 95%，完成仍由 didFinish/Done 给 100%
+            pct = min(95, Int(totalBytesWritten / (1024 * 1024)) + 1)
+        }
+        guard pct != lastDlPct.value, pct % 2 == 0 || pct == 100 || pct >= 95 else { return }
         lastDlPct.value = pct
         callJS("window.onDownloadProgress", "\(pct)")
     }

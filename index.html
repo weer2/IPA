@@ -393,10 +393,11 @@ function dlPanelShow(name,status,pct,cls){
   document.getElementById("dlPct").textContent=Math.round(pct||0)+"%";
   document.getElementById("dlFill").style.width=(pct||0)+"%";
 }
-window.onDownloadStart=function(name){dlPanelShow(name,"正在获取下载直链…",0,"")};
+window.onDownloadStart=function(name){dlPanelShow(name,"正在获取下载直链…",0,"");dlArmTimeout()};
 window.onDownloadProgress=function(p){
   var panel=document.getElementById("dlPanel");
   if(!panel||!panel.classList.contains("show")||panel.classList.contains("err")||panel.classList.contains("ok"))return;
+  dlArmTimeout();
   var n=parseFloat(p)||0;if(n<0)n=0;if(n>100)n=100;
   document.getElementById("dlFill").style.width=n+"%";
   document.getElementById("dlPct").textContent=Math.round(n)+"%";
@@ -419,17 +420,20 @@ window.onDownloadError=function(msg){
 
 /* 下载：点击即显示面板 → 实时取 raw_url → 原生下载/进度/错误统一走面板 */
 var dlTimeout=null;
-function dlStart(name){
-  dlPanelShow(name,"正在准备下载…",0,"");
+function dlArmTimeout(){
   if(dlTimeout)clearTimeout(dlTimeout);
   dlTimeout=setTimeout(function(){
     var p=document.getElementById("dlPanel");
     if(p&&p.classList.contains("show")&&!p.classList.contains("ok")&&!p.classList.contains("err")){
-      dlPanelShow(document.getElementById("dlName").textContent||name,
-        "无法连接下载地址：准备超时，请检查网络或稍后重试",0,"err");
+      dlPanelShow(document.getElementById("dlName").textContent||"下载文件",
+        "无法连接下载地址：10 秒内无任何下载响应，请检查网络或稍后重试",0,"err");
       dlHideTimer=setTimeout(dlHide,12000);
     }
-  },20000);
+  },10000);
+}
+function dlStart(name){
+  dlPanelShow(name,"正在准备下载…",0,"");
+  dlArmTimeout();
 }
 function dlSettle(){
   if(dlTimeout){clearTimeout(dlTimeout);dlTimeout=null}

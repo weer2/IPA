@@ -12,10 +12,16 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
     weak var webView: WKWebView?
     weak var controller: UIViewController?
 
-    /// 下载进度回调节流（仅 taskDescription == "appfile" 的下载任务上报）
+    /// 下载进度回调节流（仅 taskDescription 以 appfile| 开头的下载任务上报）
     private final class ProgressBox: @unchecked Sendable { var value: Int = -1 }
     private let lastDlPct = ProgressBox()
-    private var lastMovedName: String?
+    /// 纯 delegate 模式下按 taskIdentifier 保存结果，支持并发且不串任务
+    private var dlMoved: [Int: String] = [:]
+    private var dlError: [Int: String] = [:]
+    /// base.json 带进度下载（taskDescription == "syncbase|..."）
+    private var syncBaseCompletion: (([String: Any]?) -> Void)?
+    private var syncBaseObj: [String: Any]?
+    private var syncBaseLastPct: Int = -1
     private var pwTimer: Timer?
 
     private let cacheTimeKey = "ipa_cached_at"
@@ -203,6 +209,23 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         }.resume()
     }
 
+    /// base.json 体积较大（约 8MB），改用 fileSession 下载以拿到真实进度。
+    /// 纯 delegate 模式：进度在 didWriteData 上报，落盘在 didFinish 落盘，
+    /// 收口（成功 JSON / 失败）在 didCompleteWithError 里回调 completion。
+    private func fetchBaseWithProgress(_ completion: @escaping ([String: Any]?) -> Void) {
+        let ts = Int(Date().timeIntervalSince1970)
+        guard let url = URL(string: "\(cloudBase)base.json?t=\(ts)") else { completion(nil); return }
+        var req = URLRequest(url: url)
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        syncBaseCompletion = completion
+        syncBaseObj = nil
+        syncBaseLastPct = -1
+        callJS("window.onSyncProgress", "start")
+        let task = fileSession.downloadTask(with: req)
+        task.taskDescription = "syncbase|base.json"
+        task.resume()
+    }
+
     /// 启动定时器：每 4 小时后台刷新一次密码（与服务端 4h 工作流双保险）
     private func startPasswordTimer() {
         guard pwTimer == nil else { return }
@@ -304,7 +327,7 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
             var pwObj: [String: Any]?
             if needBase {
                 group.enter()
-                self.fetchCloudJSON("base.json") { baseObj = $0; group.leave() }
+                self.fetchBaseWithProgress { baseObj = $0; group.leave() }
             }
             if needDelta {
                 group.enter()
@@ -466,53 +489,9 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
                 return
             }
             let safeName = (name as NSString).lastPathComponent
-            self.lastMovedName = nil
             self.lastDlPct.value = -1
-            let task = self.fileSession.downloadTask(with: url) { [weak self] tmp, resp, err in
-                guard let self = self else { return }
-                if let err = err {
-                    self.callJS("window.onDownloadError", err.localizedDescription)
-                    return
-                }
-                guard let tmp = tmp else {
-                    self.callJS("window.onDownloadError", "下载中断，未收到文件")
-                    return
-                }
-                if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
-                    var detail = ""
-                    if let handle = FileHandle(forReadingAtPath: tmp.path) {
-                        let data = handle.readData(ofLength: 300)
-                        handle.closeFile()
-                        if let text = String(data: data, encoding: .utf8) {
-                            let clean = text
-                                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-                                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                                .trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !clean.isEmpty { detail = " · \(String(clean.prefix(60)))" }
-                        }
-                    }
-                    self.callJS("window.onDownloadError", self.httpError(http.statusCode) + detail)
-                    return
-                }
-                let size = (try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.intValue ?? 0
-                if size == 0 {
-                    self.callJS("window.onDownloadError", "下载内容为空，链接可能已失效")
-                    return
-                }
-                guard let moved = self.lastMovedName else {
-                    self.callJS("window.onDownloadError", "文件保存失败")
-                    return
-                }
-                self.callJS("window.onDownloadProgress", "100")
-                self.callJS("window.onDownloadDone", moved)
-                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                let dest = docs.appendingPathComponent(moved)
-                DispatchQueue.main.async {
-                    let avc = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
-                    avc.popoverPresentationController?.sourceView = self.webView
-                    self.controller?.present(avc, animated: true, completion: nil)
-                }
-            }
+            // 纯 delegate 模式：不能传 completion handler，否则 didFinish/didWriteData 被系统抑制
+            let task = self.fileSession.downloadTask(with: url)
             task.taskDescription = "appfile|\(safeName)"
             task.resume()
         }
@@ -520,38 +499,116 @@ class NativeBridge: NSObject, WKScriptMessageHandler, URLSessionDownloadDelegate
         getRaw()
     }
 
-    // MARK: - URLSessionDownloadDelegate：真实下载进度 + 文件落盘
+    // MARK: - URLSessionDownloadDelegate：真实下载进度 + 文件落盘（纯 delegate，含 base 同步）
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        guard let desc = downloadTask.taskDescription, desc.hasPrefix("appfile|") else { return }
+        guard let desc = downloadTask.taskDescription else { return }
         // Content-Length 未知（totalBytesExpectedToWrite <= 0，CDN 常见）时用已下载字节估算进度，
-        // 保证进度回调持续触发，否则前端会误判“无响应/停滞”。
+        // 保证进度回调持续触发，否则前端会误判"无响应/停滞"。
         let pct: Int
         if totalBytesExpectedToWrite > 0 {
             pct = Int(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) * 100)
         } else {
-            // 未知总长：每 1MB 递增 1%，上限 95%，完成仍由 didFinish/Done 给 100%
             pct = min(95, Int(totalBytesWritten / (1024 * 1024)) + 1)
         }
-        guard pct != lastDlPct.value, pct % 2 == 0 || pct == 100 || pct >= 95 else { return }
-        lastDlPct.value = pct
-        callJS("window.onDownloadProgress", "\(pct)")
+        if desc.hasPrefix("syncbase|") {
+            guard pct != syncBaseLastPct else { return }
+            syncBaseLastPct = pct
+            let mb = Double(totalBytesWritten) / 1024 / 1024
+            callJS("window.onSyncProgress", "\(pct)|\(String(format: "%.1f", mb))|base")
+        } else if desc.hasPrefix("appfile|") {
+            guard pct != lastDlPct.value, pct % 2 == 0 || pct == 100 || pct >= 95 else { return }
+            lastDlPct.value = pct
+            callJS("window.onDownloadProgress", "\(pct)")
+        }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        guard let desc = downloadTask.taskDescription, desc.hasPrefix("appfile|"),
-              let http = downloadTask.response as? HTTPURLResponse, http.statusCode < 400 else { return }
+        guard let desc = downloadTask.taskDescription else { return }
+        let tid = downloadTask.taskIdentifier
+        if desc.hasPrefix("syncbase|") {
+            // base.json 落盘：直接读成 JSON 对象，交给 didComplete 收口
+            if let http = downloadTask.response as? HTTPURLResponse, http.statusCode >= 400 {
+                dlError[tid] = httpError(http.statusCode)
+                return
+            }
+            if let d = try? Data(contentsOf: location),
+               let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                syncBaseObj = obj
+            } else {
+                dlError[tid] = "目录数据下载内容无效"
+            }
+            return
+        }
+        guard desc.hasPrefix("appfile|") else { return }
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode >= 400 {
+            var detail = ""
+            if let text = try? String(contentsOf: location, encoding: .utf8) {
+                let clean = text
+                    .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { detail = " · \(String(clean.prefix(60)))" }
+            }
+            dlError[tid] = httpError(http.statusCode) + detail
+            return
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? NSNumber)?.intValue ?? 0
+        if size == 0 {
+            dlError[tid] = "下载内容为空，链接可能已失效"
+            return
+        }
         let safeName = String(desc.dropFirst("appfile|".count))
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dest = docs.appendingPathComponent(safeName)
         try? FileManager.default.removeItem(at: dest)
         do {
             try FileManager.default.moveItem(at: location, to: dest)
-            lastMovedName = safeName
+            dlMoved[tid] = safeName
         } catch {
-            lastMovedName = nil
+            dlError[tid] = "文件保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 纯 delegate 模式的收口：成功/失败都在这里回调，替代被抑制的 completion handler
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let desc = task.taskDescription else { return }
+        let tid = task.taskIdentifier
+        if desc.hasPrefix("syncbase|") {
+            let obj = error == nil ? syncBaseObj : nil
+            let comp = syncBaseCompletion
+            syncBaseCompletion = nil
+            syncBaseObj = nil
+            dlError.removeValue(forKey: tid)
+            callJS("window.onSyncProgress", "done")
+            comp?(obj)
+            return
+        }
+        guard desc.hasPrefix("appfile|") else { return }
+        if let err = error {
+            callJS("window.onDownloadError", err.localizedDescription)
+            dlMoved.removeValue(forKey: tid); dlError.removeValue(forKey: tid)
+            return
+        }
+        if let msg = dlError.removeValue(forKey: tid) {
+            callJS("window.onDownloadError", msg)
+            dlMoved.removeValue(forKey: tid)
+            return
+        }
+        guard let moved = dlMoved.removeValue(forKey: tid) else {
+            callJS("window.onDownloadError", "文件保存失败")
+            return
+        }
+        callJS("window.onDownloadProgress", "100")
+        callJS("window.onDownloadDone", moved)
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dest = docs.appendingPathComponent(moved)
+        DispatchQueue.main.async { [weak self] in
+            let avc = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
+            avc.popoverPresentationController?.sourceView = self?.webView
+            self?.controller?.present(avc, animated: true, completion: nil)
         }
     }
 

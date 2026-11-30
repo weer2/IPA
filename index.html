@@ -224,6 +224,13 @@ body{padding-bottom:env(safe-area-inset-bottom)}
 .dl-foot .dl-status{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dl-foot .dl-pct{font-variant-numeric:tabular-nums;font-weight:700;color:#fff}
 .dl-panel.err .dl-status{color:#ffb3b3}
+/* 目录数据同步进度条（base.json 较大时显示） */
+.sync-bar{margin:10px 2px 0;display:none}
+.sync-bar.show{display:block}
+.sync-line{display:flex;justify-content:space-between;gap:10px;font-size:11px;color:var(--sub);margin-bottom:5px}
+.sync-line .sync-pct{font-variant-numeric:tabular-nums;font-weight:700;color:var(--ink)}
+.sync-track{height:6px;border-radius:99px;background:var(--line);overflow:hidden}
+.sync-fill{height:100%;width:0;border-radius:99px;background:#4f9cf9;transition:width .2s}
 </style>
 </head>
 <body>
@@ -246,6 +253,10 @@ body{padding-bottom:env(safe-area-inset-bottom)}
     </div>
     <div class="st-row" id="stAppRow">📱 网盘 APP 抓取 <b id="stAppAt">—</b><span class="rtime" id="stAppStat"></span></div>
     <div class="st-row" id="stPwRow">🔑 密码抓取 <b id="stPwAt">—</b><span class="rtime" id="stPwStat"></span></div>
+    <div class="sync-bar" id="syncBar">
+      <div class="sync-line"><span id="syncText">正在同步目录数据…</span><span class="sync-pct" id="syncPct">0%</span></div>
+      <div class="sync-track"><div class="sync-fill" id="syncFill"></div></div>
+    </div>
   </div>
   <div class="hero">
     <div class="hi">📦</div>
@@ -365,9 +376,23 @@ window.onCloudStatus=function(jsonStr){
   }catch(e){}
 };
 window.onCloudOK=function(t){
+  hideSyncBar();
   setStatus("cloud",t||state.cloudAt||"","服务端最后更新");
   if(!document.getElementById("stAppRow")||document.getElementById("stAppRow").style.display!=="flex")
     setFetchLines(t||state.cloudAt||"",state.appStat||"",state.passwordAt||"","每 4 小时抓取");
+};
+/* 目录数据(base.json)同步进度：start / pct|MB|base / done */
+function hideSyncBar(){var b=document.getElementById("syncBar");if(b)b.classList.remove("show")}
+window.onSyncProgress=function(s){
+  var b=document.getElementById("syncBar");if(!b)return;
+  if(s==="start"){b.classList.add("show");document.getElementById("syncText").textContent="正在同步目录数据…";
+    document.getElementById("syncPct").textContent="0%";document.getElementById("syncFill").style.width="0%";return}
+  if(s==="done"){hideSyncBar();return}
+  var a=String(s).split("|"),pct=parseFloat(a[0])||0,mb=a[1]||"";
+  b.classList.add("show");
+  document.getElementById("syncFill").style.width=Math.min(100,pct)+"%";
+  document.getElementById("syncPct").textContent=Math.round(pct)+"%";
+  document.getElementById("syncText").textContent="正在同步目录数据"+(mb?(" · "+mb+" MB"):"");
 };
 /* 手动刷新按钮完成回调 */
 window.onRefreshDone=function(msg){

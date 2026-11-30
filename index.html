@@ -403,11 +403,13 @@ window.onDownloadProgress=function(p){
   document.getElementById("dlStatus").textContent="正在下载…"+(n>=99?" 正在整理文件":"");
 };
 window.onDownloadDone=function(name){
+  dlSettle();
   dlPanelShow(name,"下载完成，请在「文件」App 中查看",100,"ok");
   toast("已保存，请在「文件」App 中查看");
   dlHideTimer=setTimeout(dlHide,4000);
 };
 window.onDownloadError=function(msg){
+  dlSettle();
   var panel=document.getElementById("dlPanel");
   var nm=panel?document.getElementById("dlName").textContent:"下载文件";
   var pct=panel?(parseFloat(document.getElementById("dlPct"))||0):0;
@@ -415,20 +417,39 @@ window.onDownloadError=function(msg){
   dlHideTimer=setTimeout(dlHide,10000);
 };
 
-/* 下载：点击时实时取 raw_url（原生下载后本地分享，规避浏览器标记域名） */
+/* 下载：点击即显示面板 → 实时取 raw_url → 原生下载/进度/错误统一走面板 */
+var dlTimeout=null;
+function dlStart(name){
+  dlPanelShow(name,"正在准备下载…",0,"");
+  if(dlTimeout)clearTimeout(dlTimeout);
+  dlTimeout=setTimeout(function(){
+    var p=document.getElementById("dlPanel");
+    if(p&&p.classList.contains("show")&&!p.classList.contains("ok")&&!p.classList.contains("err")){
+      dlPanelShow(document.getElementById("dlName").textContent||name,
+        "无法连接下载地址：准备超时，请检查网络或稍后重试",0,"err");
+      dlHideTimer=setTimeout(dlHide,12000);
+    }
+  },20000);
+}
+function dlSettle(){
+  if(dlTimeout){clearTimeout(dlTimeout);dlTimeout=null}
+}
 function requestDownload(site,path,name){
+  dlStart(name);
   if(hasNative()){
-    toast("正在准备下载…");
     callNative({action:"download",site:site,path:path,name:name});
     return;
   }
   var base=apiBase();
-  if(base===null){toast("请在 App 内点击下载，或点 ⚙ 设置代理");return}
-  toast("正在获取下载链接…");
+  if(base===null){dlSettle();window.onDownloadError("网页模式需设置代理，或在 App 内下载");return}
   fetch(base+"/api/download-url?site="+encodeURIComponent(site)+"&path="+encodeURIComponent(path),{cache:"no-store"})
-    .then(function(r){return r.json()})
-    .then(function(d){if(d.url)openUrl(d.url);else toast("直链获取失败，请在 App 内下载")})
-    .catch(function(){toast("直链获取失败")});
+    .then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json()})
+    .then(function(d){
+      if(d.url){dlSettle();dlPanelShow(name,"已获取链接，正在打开…",100,"ok");
+        dlHideTimer=setTimeout(dlHide,2500);openUrl(d.url)}
+      else window.onDownloadError("直链获取失败，请确认网盘密码后重试");
+    })
+    .catch(function(e){window.onDownloadError("无法连接下载地址："+(e&&e.message||"网络异常"))});
 }
 function apiBase(){var p=(state.proxy||"").replace(/\/+$/,"");if(p)return p;
   if(location.protocol==="http:"||location.protocol==="https:")return "";return null}

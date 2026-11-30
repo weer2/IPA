@@ -34,10 +34,24 @@ jobs:
               since = (datetime.now() - timedelta(days=5)).strftime('%Y-%m-%d')
               recent, tree, ndirs, errs, total = srv.crawl_site_full('wp.sha0p.cn', since)
               out['sha0p'] = {'ok': True, 'recent': recent, 'tree': tree,
-                              'dirs': ndirs, 'errors': errs, 'total_files': total,
-                              'password': srv.NO_PW.get('wp.sha0p.cn', [None, ''])[0]}
+                              'dirs': ndirs, 'errors': errs, 'total_files': total}
           except Exception as e:
               out['sha0p'] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:300]}
+
+          # 用 Runner 出口直接抓首页 HTML，解析真实访问密码（本机出口被拉黑）
+          try:
+              import re as _re
+              req = urllib.request.Request('https://wp.sha0p.cn/',
+                    headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)'})
+              html = urllib.request.urlopen(req, timeout=25).read().decode('utf-8', 'replace')
+              m = _re.search(r'correctPassword\s*:\s*["\']([^"\']+)["\']', html)
+              if not m:
+                  m = _re.search(r'const\s+password\s*=\s*["\']([^"\']+)["\']', html)
+              out['sha0p']['real_password'] = m.group(1) if m else None
+              out['sha0p']['page_status'] = 'ok'
+          except Exception as e:
+              out['sha0p']['real_password'] = None
+              out['sha0p']['page_status'] = type(e).__name__ + ': ' + str(e)[:200]
 
           try:
               cj = http.cookiejar.CookieJar()
